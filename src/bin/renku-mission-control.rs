@@ -65,16 +65,20 @@ struct DragState {
 
 struct Palette {
     backdrop_base: u32,
-    strip_bg: u32,
-    strip_border: u32,
+    /// Semi-transparent macOS-style frosted top workspace strip (RRGGBBAA).
+    strip_bg_rgba: u32,
+    strip_border_rgba: u32,
     strip_text: u32,
     strip_subtext: u32,
-    btn_bg: u32,
-    btn_hover: u32,
-    btn_border: u32,
+    thumb_inactive_border_rgba: u32,
+    thumb_hover_border_rgba: u32,
+    btn_bg_rgba: u32,
+    btn_hover_rgba: u32,
+    btn_border_rgba: u32,
     pill_bg: u32,
     pill_border: u32,
     pill_text: u32,
+    pill_subtext: u32,
     card_fallback_bg: u32,
     card_fallback_border: u32,
     hint_bg: u32,
@@ -94,16 +98,19 @@ impl Palette {
         if is_dark {
             Self {
                 backdrop_base: darken_rgb(desktop_bg_rgb, 0.45),
-                strip_bg: 0x2B2B2B,
-                strip_border: 0x454545,
-                strip_text: 0xECECEC,
-                strip_subtext: 0xB0B0B0,
-                btn_bg: 0x3A3A3A,
-                btn_hover: 0x4A4A4A,
-                btn_border: 0x5A5A5A,
+                strip_bg_rgba: rgb_alpha(0x0B0E14, 0.56),
+                strip_border_rgba: rgb_alpha(0xFFFFFF, 0.14),
+                strip_text: 0xF5F7FA,
+                strip_subtext: 0xB8C2CE,
+                thumb_inactive_border_rgba: rgb_alpha(0xFFFFFF, 0.26),
+                thumb_hover_border_rgba: rgb_alpha(0xFFFFFF, 0.55),
+                btn_bg_rgba: rgb_alpha(0xFFFFFF, 0.12),
+                btn_hover_rgba: rgb_alpha(0xFFFFFF, 0.22),
+                btn_border_rgba: rgb_alpha(0xFFFFFF, 0.24),
                 pill_bg: 0x323232,
                 pill_border: 0x585858,
                 pill_text: 0xF0F0F0,
+                pill_subtext: 0xB8B8B8,
                 card_fallback_bg: 0x262626,
                 card_fallback_border: 0x4E4E4E,
                 hint_bg: 0x1E1E1E,
@@ -113,16 +120,19 @@ impl Palette {
         } else {
             Self {
                 backdrop_base: desktop_bg_rgb,
-                strip_bg: 0xDCDCDC,
-                strip_border: 0x9A9A9A,
-                strip_text: 0x111111,
-                strip_subtext: 0x444444,
-                btn_bg: 0xE8E8E8,
-                btn_hover: 0xF2F2F2,
-                btn_border: 0x9A9A9A,
+                strip_bg_rgba: rgb_alpha(0x0E1B2B, 0.42),
+                strip_border_rgba: rgb_alpha(0xFFFFFF, 0.22),
+                strip_text: 0xFFFFFF,
+                strip_subtext: 0xD4E2F0,
+                thumb_inactive_border_rgba: rgb_alpha(0xFFFFFF, 0.34),
+                thumb_hover_border_rgba: rgb_alpha(0xFFFFFF, 0.68),
+                btn_bg_rgba: rgb_alpha(0xFFFFFF, 0.16),
+                btn_hover_rgba: rgb_alpha(0xFFFFFF, 0.28),
+                btn_border_rgba: rgb_alpha(0xFFFFFF, 0.30),
                 pill_bg: 0xE6E6E6,
                 pill_border: 0x9A9A9A,
                 pill_text: 0x111111,
+                pill_subtext: 0x4A4A4A,
                 card_fallback_bg: 0xEFEFEF,
                 card_fallback_border: 0x9A9A9A,
                 hint_bg: 0x222222,
@@ -619,9 +629,9 @@ impl MissionControlView {
             .top(px(self.pose.strip_offset_y))
             .w(px(self.metrics.screen.w))
             .h(px(strip_h))
-            .bg(rgb(p.strip_bg))
+            .bg(rgba(p.strip_bg_rgba))
             .border_b_1()
-            .border_color(rgb(p.strip_border))
+            .border_color(rgba(p.strip_border_rgba))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for tile in &self.strip_layout.tiles {
@@ -636,12 +646,12 @@ impl MissionControlView {
                 1.0
             };
 
-            let border_color = if is_drop || tile.is_active {
-                HAIKU_GOLD_HEX
+            let border_color_rgba = if is_drop || tile.is_active {
+                rgb_alpha(HAIKU_GOLD_HEX, 1.0)
             } else if is_hovered {
-                if p.is_dark { 0x8A8A8A } else { 0x666666 }
+                p.thumb_hover_border_rgba
             } else {
-                if p.is_dark { 0x555555 } else { 0x888888 }
+                p.thumb_inactive_border_rgba
             };
             let border_w = if is_drop || tile.is_active { 2.5 } else { 1.0 };
 
@@ -650,9 +660,9 @@ impl MissionControlView {
                 .w(px(tile.rect.w))
                 .h(px(tile.rect.h))
                 .bg(rgb(self.metrics.desktop_bg_rgb))
-                .rounded(px(2.0))
+                .rounded(px(3.0))
                 .border(px(border_w))
-                .border_color(rgb(border_color))
+                .border_color(rgba(border_color_rgba))
                 .overflow_hidden();
 
             // Miniature window rectangles inside each workspace 16:9 thumbnail
@@ -792,7 +802,7 @@ impl MissionControlView {
             bar = bar.child(slot_node);
         }
 
-        // Beveled `+` add-workspace button
+        // Translucent frosted `+` add-workspace button
         if let Some(add_rect) = self.strip_layout.add_button_rect {
             let is_drop = active_drop == Some(StripDropTarget::CreateWorkspace);
             bar = bar.child(
@@ -804,11 +814,19 @@ impl MissionControlView {
                     .top(px(add_rect.y))
                     .w(px(add_rect.w))
                     .h(px(add_rect.h))
-                    .rounded(px(3.0))
-                    .bg(rgb(if is_drop { HAIKU_GOLD_HEX } else { p.btn_bg }))
-                    .hover(|s| s.bg(rgb(p.btn_hover)))
+                    .rounded(px(4.0))
+                    .bg(rgba(if is_drop {
+                        rgb_alpha(HAIKU_GOLD_HEX, 0.95)
+                    } else {
+                        p.btn_bg_rgba
+                    }))
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
                     .border_1()
-                    .border_color(rgb(if is_drop { HAIKU_GOLD_HEX } else { p.btn_border }))
+                    .border_color(rgba(if is_drop {
+                        rgb_alpha(HAIKU_GOLD_HEX, 1.0)
+                    } else {
+                        p.btn_border_rgba
+                    }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1083,7 +1101,7 @@ impl MissionControlView {
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(p.strip_subtext))
+                            .text_color(rgb(p.pill_subtext))
                             .child(SharedString::from(
                                 self.catalog
                                     .tr("Open an application or switch workspaces above.")

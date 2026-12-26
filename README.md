@@ -20,7 +20,7 @@ Live **Mission Control / Exposé** window overview, interactive **16:9 workspace
 
 - **Live Exposé Window Overview**: Scales every open window on the current workspace into a non-overlapping, aspect-ratio-preserving grid using `BPrivate::get_window_preview` (keeping Haiku's golden window tabs and chrome intact) with native HVIF app icons inside beveled title pills.
 - **60/120Hz Physics & Keyframe Animations**: Smooth enter/exit window morphs (`keyframe` `EaseOutQuint` / `EaseInOutCubic` + staggered title-pill reveal) paired with GPUI's native analytical `SpringAnimation` for velocity-preserving hover and keyboard-selection lift, with full `--reduce-motion` support and **0.0% idle CPU**.
-- **Interactive 16:9 Workspace Strip**: Preview all workspaces with live miniature window silhouettes, click to switch, click `+` to create workspaces (up to 16), hover empty spaces to remove them (`×`), or **drag any window thumbnail directly onto another workspace (or `+`)** to move it.
+- **Interactive Semi-Transparent 16:9 Workspace Strip**: Translucent macOS-style frosted top bar showing all workspaces with live miniature window silhouettes, click to switch, click `+` to create workspaces (up to 16), hover empty spaces to remove them (`×`), or **drag any window thumbnail directly onto another workspace (or `+`)** to move it.
 - **Global Triggers & Keyboard Window Snapping**:
   - `F3` or `Ctrl+Up` (or macOS-style **4-finger swipe up**) toggles Mission Control.
   - `Ctrl+Alt+Left` / `Right` / `Up` / `Down` snaps the active window to left half, right half, maximize, or centered Deskbar-aware bounds.
