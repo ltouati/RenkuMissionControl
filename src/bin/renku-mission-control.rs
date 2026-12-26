@@ -12,12 +12,14 @@ use gpui::{
     AnimationExt, App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
-    hsla, img, point, px, rgb, rgba, size,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    point, px, rgb, rgba, size,
 };
 use image::{Frame, RgbaImage};
 use renku_kit::HaikuTheme;
-use renku_mission_control::animation::{MissionTimeline, TimelinePhase, TimelinePose, interpolate_rect};
+use renku_mission_control::animation::{
+    MissionTimeline, TimelinePhase, TimelinePose, interpolate_rect, lerp_rgb,
+};
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
     ExposeConfig, ExposeSlot, NavDirection, Rect, WindowCardInput, navigate_slots,
@@ -39,6 +41,8 @@ use std::time::Instant;
 
 const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 const DRAG_THRESHOLD_PX: f32 = 8.0;
+const PREVIEW_MAX_W: u32 = 640;
+const PREVIEW_MAX_H: u32 = 420;
 
 #[derive(Clone)]
 struct WindowVisual {
@@ -169,12 +173,17 @@ struct InitialSnapshot {
     visuals: HashMap<i32, WindowVisual>,
 }
 
-fn capture_initial_snapshot(grid_override: Option<WorkspaceGrid>) -> InitialSnapshot {
+fn capture_initial_snapshot(
+    grid_override: Option<WorkspaceGrid>,
+    initial_workspace: Option<usize>,
+) -> InitialSnapshot {
     let metrics = bridge::query_desktop_metrics();
     let (live_grid, live_active) = bridge::workspace_layout();
     let grid = grid_override.unwrap_or(live_grid);
     let workspace_count = grid.total();
-    let active_workspace = live_active.min(workspace_count.saturating_sub(1));
+    let active_workspace = initial_workspace
+        .filter(|&w| w < workspace_count)
+        .unwrap_or_else(|| live_active.min(workspace_count.saturating_sub(1)));
     bridge::keep_window_previews(true);
 
     let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
@@ -199,10 +208,12 @@ fn capture_initial_snapshot(grid_override: Option<WorkspaceGrid>) -> InitialSnap
                 })
                 .clone();
 
-            // Capture live window preview for active workspace windows immediately
-            // (and kept buffers for other workspaces when available).
-            let (preview, pw, ph) = if let Some(cap) =
-                bridge::capture_window_preview(win.token, 840, 560)
+            // Eagerly capture live previews only for the active workspace so
+            // launch stays instant and Frame-1 atlas uploads remain minimal;
+            // other workspaces capture lazily on switch_workspace().
+            let (preview, pw, ph) = if ws == active_workspace
+                && let Some(cap) =
+                    bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
             {
                 let w = cap.width as f32;
                 let h = cap.height as f32;
@@ -251,6 +262,9 @@ struct MissionControlView {
     timeline: MissionTimeline,
     pose: TimelinePose,
     last_frame_at: Instant,
+    started_at: Instant,
+    trace_enabled: bool,
+    trace_frame: u32,
     focus_handle: FocusHandle,
     reduce_motion: bool,
     keep_open: bool,
@@ -295,8 +309,11 @@ impl MissionControlView {
             active_workspace,
             &[],
         );
-        let mut timeline = MissionTimeline::new(initial_strip.strip_rect.h, config.reduce_motion);
-        let pose = timeline.advance(0.0);
+        let timeline = MissionTimeline::new(initial_strip.strip_rect.h, config.reduce_motion);
+        let pose = timeline.current_pose();
+        let now = Instant::now();
+        let trace_enabled = std::env::var("RENKU_MC_TRACE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let mut view = Self {
             palette,
@@ -314,7 +331,10 @@ impl MissionControlView {
             drag: None,
             timeline,
             pose,
-            last_frame_at: Instant::now(),
+            last_frame_at: now,
+            started_at: now,
+            trace_enabled,
+            trace_frame: 0,
             focus_handle,
             reduce_motion: config.reduce_motion,
             keep_open: config.keep_open,
@@ -431,7 +451,8 @@ impl MissionControlView {
                     .get(&win.token)
                     .is_none_or(|v| v.preview.is_none());
                 if needs_preview
-                    && let Some(cap) = bridge::capture_window_preview(win.token, 840, 560)
+                    && let Some(cap) =
+                        bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
                     && let Some(entry) = self.visuals.get_mut(&win.token)
                 {
                     entry.preview_w = cap.width as f32;
@@ -443,9 +464,10 @@ impl MissionControlView {
         self.recompute_layouts();
         self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
         // Play a crisp enter animation for the newly selected workspace's cards.
-        self.timeline = MissionTimeline::new(self.strip_layout.strip_rect.h, self.reduce_motion);
+        self.timeline =
+            MissionTimeline::new_immediate(self.strip_layout.strip_rect.h, self.reduce_motion);
         self.last_frame_at = Instant::now();
-        self.pose = self.timeline.advance(0.0);
+        self.pose = self.timeline.current_pose();
         if self.timeline.is_animating() {
             window.request_animation_frame();
         }
@@ -682,6 +704,7 @@ impl MissionControlView {
             .top(px(self.pose.strip_offset_y))
             .w(px(self.metrics.screen.w))
             .h(px(strip_h))
+            .opacity(self.pose.strip_alpha.max(0.01))
             .bg(rgba(p.strip_bg_rgba))
             .border_b_1()
             .border_color(rgba(p.strip_border_rgba))
@@ -871,17 +894,28 @@ impl MissionControlView {
             }
 
             let extra_h = if compact { 0.0 } else { 20.0 };
-            let slot_node = slot_inner.with_spring(
-                ("mc-ws-spring", ws_idx),
-                spring,
-                move |el, scale| {
-                    let lift = (scale - 1.0) * 28.0;
-                    el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
-                        .top(px(tile_y - lift))
-                        .w(px(tile_w * scale))
-                        .h(px((tile_h + extra_h) * scale))
-                },
-            );
+            let slot_node: gpui::AnyElement = if self.timeline.is_animating() {
+                slot_inner
+                    .left(px(tile_x))
+                    .top(px(tile_y))
+                    .w(px(tile_w))
+                    .h(px(tile_h + extra_h))
+                    .into_any_element()
+            } else {
+                slot_inner
+                    .with_spring(
+                        ("mc-ws-spring", ws_idx),
+                        spring,
+                        move |el, scale| {
+                            let lift = (scale - 1.0) * 28.0;
+                            el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
+                                .top(px(tile_y - lift))
+                                .w(px(tile_w * scale))
+                                .h(px((tile_h + extra_h) * scale))
+                        },
+                    )
+                    .into_any_element()
+            };
 
             bar = bar.child(slot_node);
         }
@@ -1202,23 +1236,23 @@ impl MissionControlView {
                 fallback.into_any_element()
             };
 
-            // Centered beveled title pill below each live window card
+            // Centered beveled title pill below each live window card (opacity
+            // on the container fades icon, border, background, and label together
+            // so the app icon never floats alone at morph_t == 0.0).
             let mut pill = div()
                 .mt(px(8.0 + self.pose.pill_offset_y))
                 .max_w(px((base_rect.w + 48.0).clamp(160.0, 420.0)))
                 .h(px(24.0))
                 .px(px(10.0))
                 .rounded(px(3.0))
-                .bg(rgba(rgb_alpha(p.pill_bg, self.pose.pill_alpha * 0.96)))
+                .opacity(self.pose.pill_alpha)
+                .bg(rgba(rgb_alpha(p.pill_bg, 0.96)))
                 .border_1()
-                .border_color(rgba(rgb_alpha(
-                    if is_highlighted {
-                        HAIKU_GOLD_HEX
-                    } else {
-                        p.pill_border
-                    },
-                    self.pose.pill_alpha,
-                )))
+                .border_color(rgb(if is_highlighted {
+                    HAIKU_GOLD_HEX
+                } else {
+                    p.pill_border
+                }))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1237,11 +1271,11 @@ impl MissionControlView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(12.0))
-                    .text_color(rgba(rgb_alpha(p.pill_text, self.pose.pill_alpha)))
+                    .text_color(rgb(p.pill_text))
                     .child(SharedString::from(title)),
             );
 
-            let card = div()
+            let card_el = div()
                 .id(("mc-win-card", token as usize))
                 .cursor_pointer()
                 .absolute()
@@ -1282,15 +1316,26 @@ impl MissionControlView {
                 .flex_col()
                 .items_center()
                 .child(div().w_full().flex_1().child(card_body))
-                .child(pill)
-                .with_spring(("mc-card-spring", token as usize), spring, move |el, scale| {
-                    let w = base_rect.w * scale;
-                    let h = base_rect.h * scale;
-                    let x = base_rect.x - (w - base_rect.w) * 0.5;
-                    let y = base_rect.y - (h - base_rect.h) * 0.5;
-                    el.left(px(x)).top(px(y)).w(px(w)).h(px(h + 36.0))
-                })
-                .into_any_element();
+                .child(pill);
+
+            let card = if self.timeline.is_animating() {
+                card_el
+                    .left(px(base_rect.x))
+                    .top(px(base_rect.y))
+                    .w(px(base_rect.w))
+                    .h(px(base_rect.h + 36.0))
+                    .into_any_element()
+            } else {
+                card_el
+                    .with_spring(("mc-card-spring", token as usize), spring, move |el, scale| {
+                        let w = base_rect.w * scale;
+                        let h = base_rect.h * scale;
+                        let x = base_rect.x - (w - base_rect.w) * 0.5;
+                        let y = base_rect.y - (h - base_rect.h) * 0.5;
+                        el.left(px(x)).top(px(y)).w(px(w)).h(px(h + 36.0))
+                    })
+                    .into_any_element()
+            };
 
             elements.push(card);
         }
@@ -1408,6 +1453,18 @@ impl Render for MissionControlView {
             let dt = now.duration_since(self.last_frame_at).as_secs_f32();
             self.last_frame_at = now;
             self.pose = self.timeline.advance(dt);
+            if self.trace_enabled {
+                self.trace_frame += 1;
+                eprintln!(
+                    "[mc-trace] f={} t={:.1}ms dt={:.1}ms morph={:.3} strip_y={:.1} phase={:?}",
+                    self.trace_frame,
+                    now.duration_since(self.started_at).as_secs_f64() * 1000.0,
+                    dt * 1000.0,
+                    self.pose.morph_t,
+                    self.pose.strip_offset_y,
+                    self.pose.phase,
+                );
+            }
             if self.timeline.is_animating() {
                 window.request_animation_frame();
             } else {
@@ -1423,13 +1480,23 @@ impl Render for MissionControlView {
             self.catalog.tr("Click a window to switch · Esc to close")
         };
 
+        // Fold the animated darkening vignette directly into the opaque root
+        // backdrop so gpui-renku hits its zero-blend/no-clear fast path instead
+        // of rasterizing a second 2048×1280 alpha-blended fullscreen quad.
+        let eff_vignette = if p.is_dark {
+            self.pose.vignette_alpha
+        } else {
+            self.pose.vignette_alpha * 0.52
+        };
+        let backdrop_rgb = lerp_rgb(p.backdrop_base, 0x000000, eff_vignette);
+
         let mut root = div()
             .id("mc-root")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(p.backdrop_base))
+            .bg(rgb(backdrop_rgb))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1441,22 +1508,6 @@ impl Render for MissionControlView {
                         this.begin_exit(None, window, cx);
                     }
                 }),
-            )
-            // Animated darkening vignette over desktop color (richer RenkuOS steel-blue in Light Mode)
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(hsla(
-                        0.0,
-                        0.0,
-                        0.0,
-                        if p.is_dark {
-                            self.pose.vignette_alpha
-                        } else {
-                            self.pose.vignette_alpha * 0.52
-                        },
-                    )),
             );
 
         if self.slots.is_empty() {
@@ -1590,7 +1641,7 @@ fn main() {
         };
 
         // Capture live window previews BEFORE our fullscreen overlay opens!
-        let snapshot = capture_initial_snapshot(grid_override);
+        let snapshot = capture_initial_snapshot(grid_override, initial_workspace);
         let screen = snapshot.metrics.screen;
 
         let options = WindowOptions {
