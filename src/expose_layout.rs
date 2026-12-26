@@ -327,6 +327,32 @@ pub fn navigate_slots(
     best.map(|(idx, _)| idx).or(Some(cur_idx))
 }
 
+/// Returns slot indices sorted back-to-front matching the desktop stacking
+/// order (`desktop_front_to_back_tokens`, index 0 = frontmost), optionally
+/// lifting `top_token` (e.g. hovered, dragged, or exiting-to-focus window) so
+/// it paints last on top of all siblings.
+pub fn sort_slots_for_paint(
+    slots: &[ExposeSlot],
+    desktop_front_to_back_tokens: &[i32],
+    top_token: Option<i32>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&idx| {
+        let token = slots[idx].token;
+        if top_token == Some(token) {
+            // Paint last (frontmost on screen)
+            return (1u8, 0usize, idx);
+        }
+        // Higher index in front-to-back list = further back on desktop -> paint earlier.
+        let z_from_front = desktop_front_to_back_tokens
+            .iter()
+            .position(|&t| t == token)
+            .unwrap_or(desktop_front_to_back_tokens.len());
+        (0u8, usize::MAX - z_from_front, idx)
+    });
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +475,27 @@ mod tests {
         assert_eq!(navigate_slots(&slots, Some(br), NavDirection::Up), Some(tr));
         assert_eq!(navigate_slots(&slots, Some(br), NavDirection::Left), Some(bl));
         assert_eq!(navigate_slots(&slots, None, NavDirection::Next), Some(0));
+    }
+
+    #[test]
+    fn sort_slots_for_paint_preserves_back_to_front_desktop_z_order_and_lifts_top_token() {
+        let vp = Rect::new(0.0, 112.0, 1920.0, 968.0);
+        // Desktop front-to-back order: 30 (frontmost), 10 (middle), 20 (bottommost)
+        let inputs = vec![
+            mk(30, 800.0, 400.0, 600.0, 400.0),
+            mk(10, 50.0, 50.0, 600.0, 400.0),
+            mk(20, 400.0, 200.0, 600.0, 400.0),
+        ];
+        let slots = solve_expose_layout(&inputs, vp, ExposeConfig::default());
+        let front_to_back = [30, 10, 20];
+
+        let order = sort_slots_for_paint(&slots, &front_to_back, None);
+        let tokens: Vec<i32> = order.iter().map(|&i| slots[i].token).collect();
+        assert_eq!(tokens, vec![20, 10, 30]);
+
+        // Focusing / hovering token 20 lifts it above all siblings (painted last).
+        let lifted = sort_slots_for_paint(&slots, &front_to_back, Some(20));
+        let lifted_tokens: Vec<i32> = lifted.iter().map(|&i| slots[i].token).collect();
+        assert_eq!(lifted_tokens, vec![10, 30, 20]);
     }
 }

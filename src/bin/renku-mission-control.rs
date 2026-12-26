@@ -20,12 +20,12 @@ use image::{Frame, RgbaImage};
 use renku_kit::HaikuTheme;
 use renku_mission_control::animation::{
     MissionTimeline, SlidePose, TimelinePhase, TimelinePose, WorkspaceSlideTimeline,
-    interpolate_rect, lerp_rgb,
+    interpolate_rect,
 };
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
     ExposeConfig, ExposeSlot, NavDirection, Rect, WindowCardInput, navigate_slots,
-    solve_expose_layout,
+    solve_expose_layout, sort_slots_for_paint,
 };
 use renku_mission_control::i18n::Catalog;
 use renku_mission_control::icons::{McIcon, mc_icon_image};
@@ -74,7 +74,6 @@ struct DragState {
 }
 
 struct Palette {
-    backdrop_base: u32,
     /// Semi-transparent macOS-style frosted top workspace strip (RRGGBBAA).
     strip_bg_rgba: u32,
     strip_border_rgba: u32,
@@ -97,7 +96,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn from_theme(theme: &HaikuTheme, desktop_bg_rgb: u32, force_dark: Option<bool>) -> Self {
+    fn from_theme(theme: &HaikuTheme, force_dark: Option<bool>) -> Self {
         let is_dark = force_dark.unwrap_or_else(|| {
             let p = theme.panel_bg;
             let lum = 0.2126 * ((p >> 16) & 0xFF) as f32
@@ -107,7 +106,6 @@ impl Palette {
         });
         if is_dark {
             Self {
-                backdrop_base: darken_rgb(desktop_bg_rgb, 0.45),
                 strip_bg_rgba: rgb_alpha(0x0B0E14, 0.56),
                 strip_border_rgba: rgb_alpha(0xFFFFFF, 0.14),
                 strip_text: 0xF5F7FA,
@@ -129,7 +127,6 @@ impl Palette {
             }
         } else {
             Self {
-                backdrop_base: desktop_bg_rgb,
                 strip_bg_rgba: rgb_alpha(0x0E1B2B, 0.42),
                 strip_border_rgba: rgb_alpha(0xFFFFFF, 0.22),
                 strip_text: 0xFFFFFF,
@@ -153,13 +150,6 @@ impl Palette {
     }
 }
 
-fn darken_rgb(color: u32, factor: f32) -> u32 {
-    let r = (((color >> 16) & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
-    let g = (((color >> 8) & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
-    let b = ((color & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
-    (r << 16) | (g << 8) | b
-}
-
 fn rgb_alpha(color: u32, alpha: f32) -> u32 {
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
     (color << 8) | a
@@ -176,6 +166,8 @@ struct InitialSnapshot {
     active_workspace: usize,
     windows_by_ws: Vec<Vec<NativeWindowInfo>>,
     visuals: HashMap<i32, WindowVisual>,
+    wallpaper: Option<Arc<RenderImage>>,
+    deskbar: Option<(Arc<RenderImage>, Rect)>,
 }
 
 fn capture_initial_snapshot(
@@ -190,6 +182,14 @@ fn capture_initial_snapshot(
         .filter(|&w| w < workspace_count)
         .unwrap_or_else(|| live_active.min(workspace_count.saturating_sub(1)));
     bridge::keep_window_previews(true);
+
+    // Capture the live Tracker "Desktop" wallpaper and Deskbar BEFORE our
+    // overlay opens so Mission Control keeps the user's real background as-is
+    // and Frame 0 matches the live desktop pixel-for-pixel with zero flash.
+    let wallpaper = bridge::capture_special_window(false, 1280, 800)
+        .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
+    let deskbar = bridge::capture_special_window(true, 1280, 120)
+        .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
 
     let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
     let mut visuals: HashMap<i32, WindowVisual> = HashMap::new();
@@ -247,6 +247,8 @@ fn capture_initial_snapshot(
         active_workspace,
         windows_by_ws,
         visuals,
+        wallpaper,
+        deskbar,
     }
 }
 
@@ -254,6 +256,8 @@ struct WorkspaceSlideState {
     from_ws: usize,
     to_ws: usize,
     outgoing_slots: Vec<ExposeSlot>,
+    outgoing_wallpaper: Option<Arc<RenderImage>>,
+    outgoing_bg_rgb: u32,
     timeline: WorkspaceSlideTimeline,
     pose: SlidePose,
     last_frame_at: Instant,
@@ -269,6 +273,10 @@ struct MissionControlView {
     active_workspace: usize,
     windows_by_ws: Vec<Vec<NativeWindowInfo>>,
     visuals: HashMap<i32, WindowVisual>,
+    wallpapers_by_ws: HashMap<usize, Arc<RenderImage>>,
+    bg_rgb_by_ws: HashMap<usize, u32>,
+    deskbar: Option<(Arc<RenderImage>, Rect)>,
+    pending_switch_ws: Option<usize>,
     slots: Vec<ExposeSlot>,
     strip_layout: WorkspaceStripLayout,
     selected_idx: Option<usize>,
@@ -313,7 +321,7 @@ impl MissionControlView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let palette = Palette::from_theme(&theme, snapshot.metrics.desktop_bg_rgb, config.force_dark);
+        let palette = Palette::from_theme(&theme, config.force_dark);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -335,6 +343,13 @@ impl MissionControlView {
         let trace_enabled = std::env::var("RENKU_MC_TRACE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
+        let mut wallpapers_by_ws = HashMap::new();
+        if let Some(wp) = snapshot.wallpaper {
+            wallpapers_by_ws.insert(active_workspace, wp);
+        }
+        let mut bg_rgb_by_ws = HashMap::new();
+        bg_rgb_by_ws.insert(active_workspace, snapshot.metrics.desktop_bg_rgb);
+
         let mut view = Self {
             platform: config.platform,
             palette,
@@ -344,6 +359,10 @@ impl MissionControlView {
             active_workspace,
             windows_by_ws: snapshot.windows_by_ws,
             visuals: snapshot.visuals,
+            wallpapers_by_ws,
+            bg_rgb_by_ws,
+            deskbar: snapshot.deskbar,
+            pending_switch_ws: None,
             slots: Vec::new(),
             strip_layout: initial_strip,
             selected_idx: None,
@@ -462,6 +481,14 @@ impl MissionControlView {
             // Allow Esc to close even in --keep-open mode.
         }
         self.drag = None;
+        self.pending_switch_ws = None;
+        // Raise & unminimize the clicked target window NOW while our opaque
+        // floating Mission Control overlay still covers the desktop so by the
+        // time the 170ms exit morph lands, the real desktop matches pixel-for-
+        // pixel with zero Z-order flash.
+        if let Some(tok) = focus_token {
+            bridge::focus_window(tok, self.active_workspace);
+        }
         self.timeline.start_exit(focus_token);
         self.last_frame_at = Instant::now();
         if self.reduce_motion {
@@ -490,12 +517,86 @@ impl MissionControlView {
         }
         let from_ws = self.active_workspace;
         let outgoing_slots = self.slots.clone();
-        self.active_workspace = ws;
+        let outgoing_wallpaper = self.wallpapers_by_ws.get(&from_ws).cloned();
+        let outgoing_bg_rgb = self
+            .bg_rgb_by_ws
+            .get(&from_ws)
+            .copied()
+            .unwrap_or(self.metrics.desktop_bg_rgb);
+        let prev_screen = self.metrics.screen;
+
         bridge::activate_workspace(ws);
+
+        let has_cached_wp = self.wallpapers_by_ws.contains_key(&ws);
+        let needs_window_capture = self.windows_by_ws.get(ws).is_some_and(|list| {
+            list.iter()
+                .any(|w| self.visuals.get(&w.token).is_none_or(|v| v.preview.is_none()))
+        });
+        let updated_now = bridge::query_desktop_metrics();
+        let res_changed = (updated_now.screen.w - prev_screen.w).abs() >= 1.0
+            || (updated_now.screen.h - prev_screen.h).abs() >= 1.0;
+
+        if has_cached_wp && !needs_window_capture && !res_changed {
+            self.finish_workspace_switch(
+                from_ws,
+                ws,
+                outgoing_slots,
+                outgoing_wallpaper,
+                outgoing_bg_rgb,
+                prev_screen,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        // Unvisited workspace or per-workspace resolution change: keep the
+        // outgoing space calmly visible for 40 ms while app_server repaints
+        // the incoming Desktop wallpaper & windows, then glide seamlessly with
+        // zero flash or missing previews.
+        self.pending_switch_ws = Some(ws);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.pending_switch_ws != Some(ws) {
+                    return;
+                }
+                view.pending_switch_ws = None;
+                view.finish_workspace_switch(
+                    from_ws,
+                    ws,
+                    outgoing_slots,
+                    outgoing_wallpaper,
+                    outgoing_bg_rgb,
+                    prev_screen,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_workspace_switch(
+        &mut self,
+        from_ws: usize,
+        ws: usize,
+        outgoing_slots: Vec<ExposeSlot>,
+        outgoing_wallpaper: Option<Arc<RenderImage>>,
+        outgoing_bg_rgb: u32,
+        prev_screen: Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_workspace = ws;
         // Adapt cleanly if the target workspace uses a different screen resolution.
         let updated_metrics = bridge::query_desktop_metrics();
-        if (updated_metrics.screen.w - self.metrics.screen.w).abs() >= 1.0
-            || (updated_metrics.screen.h - self.metrics.screen.h).abs() >= 1.0
+        self.bg_rgb_by_ws.insert(ws, updated_metrics.desktop_bg_rgb);
+        if (updated_metrics.screen.w - prev_screen.w).abs() >= 1.0
+            || (updated_metrics.screen.h - prev_screen.h).abs() >= 1.0
         {
             self.metrics = updated_metrics;
             self.platform.set_window_frame(
@@ -505,7 +606,33 @@ impl MissionControlView {
                 updated_metrics.screen.w.round() as u32,
                 updated_metrics.screen.h.round() as u32,
             );
+            if let Some((_, ref mut db_rect)) = self.deskbar {
+                if let Some(live_db) = updated_metrics.deskbar {
+                    *db_rect = live_db;
+                }
+                if (db_rect.y + db_rect.h - prev_screen.h).abs() <= 12.0 {
+                    db_rect.y = (updated_metrics.screen.h - db_rect.h).max(0.0);
+                }
+                if (db_rect.w - prev_screen.w).abs() <= 12.0 {
+                    db_rect.w = updated_metrics.screen.w;
+                }
+                if (db_rect.x + db_rect.w - prev_screen.w).abs() <= 12.0 && db_rect.x > 12.0 {
+                    db_rect.x = (updated_metrics.screen.w - db_rect.w).max(0.0);
+                }
+                self.metrics.deskbar = Some(*db_rect);
+            }
+        } else {
+            self.metrics.desktop_bg_rgb = updated_metrics.desktop_bg_rgb;
         }
+
+        // Capture live incoming Desktop wallpaper so the space slide glides
+        // between real workspace backgrounds seamlessly.
+        if let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+            .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+        {
+            self.wallpapers_by_ws.insert(ws, wp);
+        }
+
         // Capture any newly available live previews for this workspace.
         if let Some(list) = self.windows_by_ws.get(ws) {
             for win in list {
@@ -546,13 +673,14 @@ impl MissionControlView {
                 from_ws,
                 to_ws: ws,
                 outgoing_slots,
+                outgoing_wallpaper,
+                outgoing_bg_rgb,
                 timeline: tl,
                 pose,
                 last_frame_at: Instant::now(),
                 frozen_progress: None,
             });
         }
-        let _ = window;
         cx.notify();
     }
 
@@ -577,6 +705,8 @@ impl MissionControlView {
                 from_ws: self.active_workspace,
                 to_ws: self.active_workspace,
                 outgoing_slots: Vec::new(),
+                outgoing_wallpaper: None,
+                outgoing_bg_rgb: self.metrics.desktop_bg_rgb,
                 timeline: tl,
                 pose,
                 last_frame_at: Instant::now(),
@@ -872,7 +1002,7 @@ impl MissionControlView {
             .top(px(self.pose.strip_offset_y))
             .w(px(self.metrics.screen.w))
             .h(px(strip_h))
-            .opacity(self.pose.strip_alpha.max(0.01))
+            .opacity(self.pose.strip_alpha)
             .bg(rgba(p.strip_bg_rgba))
             .border_b_1()
             .border_color(rgba(p.strip_border_rgba))
@@ -904,15 +1034,29 @@ impl MissionControlView {
             };
             let border_w = if show_static_gold { 2.5 } else { 1.0 };
 
+            let thumb_bg_rgb = self
+                .bg_rgb_by_ws
+                .get(&ws_idx)
+                .copied()
+                .unwrap_or(self.metrics.desktop_bg_rgb);
             let mut thumb = div()
                 .relative()
                 .w(px(tile.rect.w))
                 .h(px(tile.rect.h))
-                .bg(rgb(self.metrics.desktop_bg_rgb))
                 .rounded(px(3.0))
                 .border(px(border_w))
                 .border_color(rgba(border_color_rgba))
                 .overflow_hidden();
+
+            if let Some(wp) = self.wallpapers_by_ws.get(&ws_idx) {
+                thumb = thumb.child(
+                    img(ImageSource::Render(wp.clone()))
+                        .w_full()
+                        .h_full(),
+                );
+            } else {
+                thumb = thumb.bg(rgb(thumb_bg_rgb));
+            }
 
             // Miniature window rectangles inside each workspace 16:9 thumbnail
             // (drawn back-to-front so the active frontmost window sits on top).
@@ -1386,15 +1530,35 @@ impl MissionControlView {
             None => (0.0, 0.0, 1.0, 1.0, false),
         };
 
+        let front_to_back_tokens: Vec<i32> = self
+            .windows_by_ws
+            .get(self.active_workspace)
+            .map(|list| list.iter().map(|w| w.token).collect())
+            .unwrap_or_default();
+        let top_token = match self.pose.phase {
+            TimelinePhase::Exiting { focus_token } | TimelinePhase::Dismissed { focus_token } => {
+                focus_token
+            }
+            TimelinePhase::Entering => None,
+            TimelinePhase::Open => dragging_token.or(self.hovered_token).or_else(|| {
+                self.selected_idx
+                    .and_then(|i| self.slots.get(i))
+                    .map(|s| s.token)
+            }),
+        };
+        let paint_order = sort_slots_for_paint(&self.slots, &front_to_back_tokens, top_token);
+        let highlight_alpha = self.pose.morph_t.clamp(0.0, 1.0);
+
         let mut elements = Vec::with_capacity(self.slots.len());
-        for (idx, slot) in self.slots.iter().enumerate() {
+        for idx in paint_order {
+            let slot = &self.slots[idx];
             let token = slot.token;
             let Some(vis) = self.visuals.get(&token) else {
                 continue;
             };
             let is_selected = self.selected_idx == Some(idx);
             let is_hovered = self.hovered_token == Some(token);
-            let is_highlighted = is_hovered || is_selected;
+            let is_highlighted = (is_hovered || is_selected) && highlight_alpha > 0.02;
             let is_dragged_source = dragging_token == Some(token);
 
             // Keyframe-eased rect morph between desktop frame and Exposé slot!
@@ -1434,10 +1598,10 @@ impl MissionControlView {
                     .relative()
                     .w_full()
                     .h_full()
-                    .rounded(px(3.0))
+                    .rounded(px(3.0 * highlight_alpha))
                     .border(px(if is_highlighted { 2.5 } else { 0.0 }))
                     .border_color(if is_highlighted {
-                        rgba(rgb_alpha(HAIKU_GOLD_HEX, 1.0))
+                        rgba(rgb_alpha(HAIKU_GOLD_HEX, highlight_alpha))
                     } else {
                         rgba(0x00000000)
                     })
@@ -1455,11 +1619,11 @@ impl MissionControlView {
                     .rounded(px(3.0))
                     .bg(rgb(p.card_fallback_bg))
                     .border(px(if is_highlighted { 2.5 } else { 1.0 }))
-                    .border_color(rgb(if is_highlighted {
-                        HAIKU_GOLD_HEX
+                    .border_color(if is_highlighted {
+                        rgba(rgb_alpha(HAIKU_GOLD_HEX, highlight_alpha))
                     } else {
-                        p.card_fallback_border
-                    }))
+                        rgba(rgb_alpha(p.card_fallback_border, 1.0))
+                    })
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1489,11 +1653,10 @@ impl MissionControlView {
                 fallback.into_any_element()
             };
 
-            // Centered beveled title pill below each live window card (opacity
-            // on the container fades icon, border, background, and label together
-            // so the app icon never floats alone at morph_t == 0.0).
+            // Centered beveled title pill floating cleanly below the exact w×h
+            // window card so the window image is never vertically compressed at
+            // morph_t == 0.0 (pixel-exact match with desktop frame!).
             let mut pill = div()
-                .mt(px(8.0 + self.pose.pill_offset_y))
                 .max_w(px((base_rect.w + 48.0).clamp(160.0, 420.0)))
                 .h(px(24.0))
                 .px(px(10.0))
@@ -1527,6 +1690,17 @@ impl MissionControlView {
                     .text_color(rgb(p.pill_text))
                     .child(SharedString::from(title)),
             );
+
+            let pill_holder = div()
+                .absolute()
+                .left(px(-24.0))
+                .right(px(-24.0))
+                .bottom(px(-32.0 - self.pose.pill_offset_y))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pill);
 
             let card_el = div()
                 .id(("mc-win-card", token as usize))
@@ -1565,11 +1739,8 @@ impl MissionControlView {
                         cx.notify();
                     }),
                 )
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(div().w_full().flex_1().child(card_body))
-                .child(pill);
+                .child(card_body)
+                .child(pill_holder);
 
             let card = if self.timeline.is_animating() || is_sliding {
                 let w = base_rect.w * slide_scale;
@@ -1580,7 +1751,7 @@ impl MissionControlView {
                     .left(px(x))
                     .top(px(y))
                     .w(px(w))
-                    .h(px(h + 36.0))
+                    .h(px(h))
                     .opacity(if is_dragged_source { 0.35 } else { slide_alpha })
                     .into_any_element()
             } else {
@@ -1590,7 +1761,7 @@ impl MissionControlView {
                         let h = base_rect.h * scale;
                         let x = base_rect.x - (w - base_rect.w) * 0.5;
                         let y = base_rect.y - (h - base_rect.h) * 0.5;
-                        el.left(px(x)).top(px(y)).w(px(w)).h(px(h + 36.0))
+                        el.left(px(x)).top(px(y)).w(px(w)).h(px(h))
                     })
                     .into_any_element()
             };
@@ -1759,15 +1930,14 @@ impl Render for MissionControlView {
             self.catalog.tr("Click a window to switch · Esc to close")
         };
 
-        // Fold the animated darkening vignette directly into the opaque root
-        // backdrop so gpui-renku hits its zero-blend/no-clear fast path instead
-        // of rasterizing a second 2048×1280 alpha-blended fullscreen quad.
-        let eff_vignette = if p.is_dark {
-            self.pose.vignette_alpha
-        } else {
-            self.pose.vignette_alpha * 0.52
-        };
-        let backdrop_rgb = lerp_rgb(p.backdrop_base, 0x000000, eff_vignette);
+        let sw = self.metrics.screen.w;
+        let sh = self.metrics.screen.h;
+        let active_bg_rgb = self
+            .bg_rgb_by_ws
+            .get(&self.active_workspace)
+            .copied()
+            .unwrap_or(self.metrics.desktop_bg_rgb);
+        let active_wp = self.wallpapers_by_ws.get(&self.active_workspace).cloned();
 
         let mut root = div()
             .id("mc-root")
@@ -1775,7 +1945,7 @@ impl Render for MissionControlView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(backdrop_rgb))
+            .bg(rgb(SPACE_BACKDROP_HEX))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1789,6 +1959,75 @@ impl Render for MissionControlView {
                     }
                 }),
             );
+
+        // Keep the user's real desktop background completely as-is (no solid
+        // tint or dimming flash), sliding seamlessly between workspaces!
+        let make_bg_pane = |dx: f32, dy: f32, bg_rgb: u32, wp: Option<Arc<RenderImage>>| {
+            let mut pane = div()
+                .absolute()
+                .left(px(dx))
+                .top(px(dy))
+                .w(px(sw))
+                .h(px(sh))
+                .overflow_hidden()
+                .bg(rgb(bg_rgb));
+            if let Some(wp_img) = wp {
+                pane = pane.child(
+                    img(ImageSource::Render(wp_img))
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(px(sw))
+                        .h(px(sh)),
+                );
+            }
+            pane
+        };
+
+        if let Some(slide) = &self.slide {
+            if slide.pose.is_bouncing {
+                root = root.child(make_bg_pane(
+                    slide.pose.outgoing_dx,
+                    slide.pose.outgoing_dy,
+                    active_bg_rgb,
+                    active_wp,
+                ));
+            } else {
+                root = root.child(make_bg_pane(
+                    slide.pose.outgoing_dx,
+                    slide.pose.outgoing_dy,
+                    slide.outgoing_bg_rgb,
+                    slide.outgoing_wallpaper.clone(),
+                ));
+                root = root.child(make_bg_pane(
+                    slide.pose.incoming_dx,
+                    slide.pose.incoming_dy,
+                    active_bg_rgb,
+                    active_wp,
+                ));
+            }
+        } else {
+            root = root.child(make_bg_pane(0.0, 0.0, active_bg_rgb, active_wp));
+        }
+
+        // Smoothly dissolve the real Deskbar out on open and back in on close
+        // so Frame 0 and final close frame match the live desktop pixel-for-pixel.
+        if self.slide.is_none()
+            && let Some((db_img, db_rect)) = &self.deskbar
+        {
+            let db_alpha = (1.0 - self.pose.morph_t).clamp(0.0, 1.0);
+            if db_alpha > 0.01 {
+                root = root.child(
+                    img(ImageSource::Render(db_img.clone()))
+                        .absolute()
+                        .left(px(db_rect.x))
+                        .top(px(db_rect.y))
+                        .w(px(db_rect.w))
+                        .h(px(db_rect.h))
+                        .opacity(db_alpha),
+                );
+            }
+        }
 
         // Render outgoing sliding workspace cards if mid-transition.
         if let Some(slide) = &self.slide
@@ -2410,7 +2649,7 @@ fn run_switch_workspace_cli(
             .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
 
         let theme = HaikuTheme::from_system();
-        let palette = Palette::from_theme(&theme, metrics.desktop_bg_rgb, force_dark);
+        let palette = Palette::from_theme(&theme, force_dark);
         let catalog = match &locale_override {
             Some(loc) => Catalog::for_locale(loc),
             None => Catalog::from_system_locale(),
@@ -2572,6 +2811,12 @@ fn main() {
         let snapshot = capture_initial_snapshot(grid_override, initial_workspace);
         let screen = snapshot.metrics.screen;
 
+        // Pin Mission Control across ALL workspaces as a borderless floating
+        // overlay so switching workspaces inside Exposé never hides or flashes
+        // the window.
+        platform_for_run.set_next_window_flags(WindowFlags(
+            WindowFlags::BORDERLESS.0 | WindowFlags::FLOATING.0 | WindowFlags::ALL_WORKSPACES.0,
+        ));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
