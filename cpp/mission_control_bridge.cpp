@@ -8,6 +8,8 @@
 #include <File.h>
 #include <InterfaceDefs.h>
 #include <Message.h>
+#include <MessageFilter.h>
+#include <Messenger.h>
 #include <NodeInfo.h>
 #include <OS.h>
 #include <Rect.h>
@@ -16,13 +18,17 @@
 #include <String.h>
 #include <Window.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
+#include <mutex>
 #include <unistd.h>
+#include <utility>
 
 // Exact ABI-matching declarations from RenkuOS headers/private/interface/WindowInfo.h
 struct window_info {
@@ -98,6 +104,7 @@ is_ignored_team(team_id team, team_id selfTeam, char* outAppName, size_t appName
 		return false;
 
 	if (std::strcmp(info.signature, "application/x-vnd.Be-TSKB") == 0
+		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-Deskbar") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-MissionControl") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-ControlCenter") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-NotificationCenter") == 0) {
@@ -137,6 +144,51 @@ is_candidate_window(const client_window_info* info, team_id selfTeam,
 
 typedef status_t (*SetWindowWorkspacesFn)(int32, uint32);
 typedef status_t (*SnapWindowFn)(int32, BRect);
+typedef status_t (*BounceWorkspaceEdgeFn)(int32, int32);
+
+static const uint32 kMsgSwitchWorkspace = 'MCsw';
+static std::mutex gIpcMutex;
+static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
+static bool gIpcFilterInstalled = false;
+
+class MissionControlIpcFilter : public BMessageFilter {
+public:
+	MissionControlIpcFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE)
+	{
+	}
+
+	filter_result Filter(BMessage* message, BHandler** /*target*/) override
+	{
+		if (message != nullptr && message->what == kMsgSwitchWorkspace) {
+			int32 dx = 0;
+			int32 dy = 0;
+			message->FindInt32("dx", &dx);
+			message->FindInt32("dy", &dy);
+			if (dx != 0 || dy != 0) {
+				std::lock_guard<std::mutex> lock(gIpcMutex);
+				if (gPendingSwitches.size() < 8)
+					gPendingSwitches.emplace_back(dx, dy);
+			}
+			return B_SKIP_MESSAGE;
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+};
+
+static BounceWorkspaceEdgeFn
+resolve_bounce_workspace_edge()
+{
+	static bool lookedUp = false;
+	static BounceWorkspaceEdgeFn fn = nullptr;
+	if (!lookedUp) {
+		lookedUp = true;
+		fn = reinterpret_cast<BounceWorkspaceEdgeFn>(
+			dlsym(RTLD_DEFAULT, "_ZN8BPrivate21bounce_workspace_edgeEii"));
+	}
+	return fn;
+}
 
 static SetWindowWorkspacesFn
 resolve_set_window_workspaces()
@@ -571,6 +623,247 @@ renku_mc_install_global_shortcut(const char* settings_path,
 		return -4;
 	}
 	return 0;
+}
+
+int32_t
+renku_mc_install_ipc_filter(void)
+{
+	if (be_app == nullptr)
+		return -1;
+	std::lock_guard<std::mutex> lock(gIpcMutex);
+	if (gIpcFilterInstalled)
+		return 0;
+	if (be_app->Lock()) {
+		be_app->AddCommonFilter(new MissionControlIpcFilter());
+		be_app->Unlock();
+		gIpcFilterInstalled = true;
+		return 0;
+	}
+	return -2;
+}
+
+int32_t
+renku_mc_poll_workspace_switch(int32_t* out_dx, int32_t* out_dy)
+{
+	if (out_dx == nullptr || out_dy == nullptr)
+		return 0;
+	std::lock_guard<std::mutex> lock(gIpcMutex);
+	if (gPendingSwitches.empty())
+		return 0;
+	auto item = gPendingSwitches.front();
+	gPendingSwitches.pop_front();
+	*out_dx = item.first;
+	*out_dy = item.second;
+	return 1;
+}
+
+int32_t
+renku_mc_send_workspace_switch_to_running(int32_t dx, int32_t dy)
+{
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+	if (be_roster == nullptr)
+		return 0;
+
+	thread_info ti;
+	team_id selfTeam = -1;
+	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
+		selfTeam = ti.team;
+
+	BList teams;
+	be_roster->GetAppList("application/x-vnd.RenkuOS-MissionControl", &teams);
+	for (int32 i = 0; i < teams.CountItems(); i++) {
+		team_id targetTeam = static_cast<team_id>(
+			reinterpret_cast<intptr_t>(teams.ItemAt(i)));
+		if (targetTeam <= 0 || targetTeam == selfTeam)
+			continue;
+		BMessenger target(nullptr, targetTeam);
+		if (!target.IsValid())
+			continue;
+		BMessage msg(kMsgSwitchWorkspace);
+		msg.AddInt32("dx", dx);
+		msg.AddInt32("dy", dy);
+		if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
+			return 1;
+	}
+	return 0;
+}
+
+int32_t
+renku_mc_has_native_workspace_transition(void)
+{
+	return resolve_bounce_workspace_edge() != nullptr ? 1 : 0;
+}
+
+int32_t
+renku_mc_bounce_workspace_edge(int32_t dx, int32_t dy)
+{
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-CLI");
+	BounceWorkspaceEdgeFn fn = resolve_bounce_workspace_edge();
+	if (fn == nullptr)
+		return -1;
+	return fn(dx, dy) == B_OK ? 0 : -2;
+}
+
+int32_t
+renku_mc_capture_screen_scaled(int32_t max_w, int32_t max_h, uint8_t* out_bgra,
+	int32_t out_cap, int32_t* out_w, int32_t* out_h)
+{
+	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
+		|| max_w < 64 || max_h < 64 || out_cap <= 0) {
+		return -1;
+	}
+	if (max_w > 1920)
+		max_w = 1920;
+	if (max_h > 1200)
+		max_h = 1200;
+
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-CLI");
+	BScreen screen(B_MAIN_SCREEN_ID);
+	BBitmap* bmp = nullptr;
+	if (!screen.IsValid() || screen.GetBitmap(&bmp, false) != B_OK || bmp == nullptr) {
+		delete bmp;
+		return -2;
+	}
+
+	int32 sw = bmp->Bounds().IntegerWidth() + 1;
+	int32 sh = bmp->Bounds().IntegerHeight() + 1;
+	if (sw <= 0 || sh <= 0 || bmp->Bits() == nullptr
+		|| (bmp->ColorSpace() != B_RGB32 && bmp->ColorSpace() != B_RGBA32)) {
+		delete bmp;
+		return -3;
+	}
+
+	int32 dw = sw;
+	int32 dh = sh;
+	if (dw > max_w || dh > max_h) {
+		if (static_cast<int64_t>(max_w) * sh > static_cast<int64_t>(max_h) * sw) {
+			dh = max_h;
+			dw = std::max<int32>(1, static_cast<int32>((static_cast<int64_t>(dh) * sw) / sh));
+		} else {
+			dw = max_w;
+			dh = std::max<int32>(1, static_cast<int32>((static_cast<int64_t>(dw) * sh) / sw));
+		}
+	}
+
+	int64_t needed = static_cast<int64_t>(dw) * static_cast<int64_t>(dh) * 4;
+	if (needed > out_cap) {
+		delete bmp;
+		return -4;
+	}
+
+	const uint8_t* src = static_cast<const uint8_t*>(bmp->Bits());
+	int32 sbpr = bmp->BytesPerRow();
+	if (dw == sw && dh == sh) {
+		for (int32 y = 0; y < dh; y++) {
+			const uint8_t* srow = src + y * sbpr;
+			uint8_t* drow = out_bgra + static_cast<size_t>(y) * dw * 4;
+			std::memcpy(drow, srow, static_cast<size_t>(dw) * 4);
+			for (int32 x = 0; x < dw; x++)
+				drow[x * 4 + 3] = 255;
+		}
+	} else {
+		// Fast 2x2 bilinear sample downscale for crisp text & zero stair-stepping.
+		for (int32 y = 0; y < dh; y++) {
+			float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(sh)
+				/ static_cast<float>(dh) - 0.5f;
+			int32 y0 = std::clamp<int32>(static_cast<int32>(std::floor(fy)), 0, sh - 1);
+			int32 y1 = std::min<int32>(y0 + 1, sh - 1);
+			uint32_t wy = static_cast<uint32_t>(std::clamp(fy - y0, 0.0f, 1.0f) * 256.0f);
+			uint32_t iwy = 256 - wy;
+			const uint8_t* r0 = src + y0 * sbpr;
+			const uint8_t* r1 = src + y1 * sbpr;
+			uint8_t* drow = out_bgra + static_cast<size_t>(y) * dw * 4;
+			for (int32 x = 0; x < dw; x++) {
+				float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(sw)
+					/ static_cast<float>(dw) - 0.5f;
+				int32 x0 = std::clamp<int32>(static_cast<int32>(std::floor(fx)), 0, sw - 1);
+				int32 x1 = std::min<int32>(x0 + 1, sw - 1);
+				uint32_t wx = static_cast<uint32_t>(std::clamp(fx - x0, 0.0f, 1.0f) * 256.0f);
+				uint32_t iwx = 256 - wx;
+				const uint8_t* p00 = r0 + x0 * 4;
+				const uint8_t* p10 = r0 + x1 * 4;
+				const uint8_t* p01 = r1 + x0 * 4;
+				const uint8_t* p11 = r1 + x1 * 4;
+				for (int c = 0; c < 3; c++) {
+					uint32_t top = p00[c] * iwx + p10[c] * wx;
+					uint32_t bot = p01[c] * iwx + p11[c] * wx;
+					drow[x * 4 + c] = static_cast<uint8_t>((top * iwy + bot * wy + 32768) >> 16);
+				}
+				drow[x * 4 + 3] = 255;
+			}
+		}
+	}
+
+	delete bmp;
+	*out_w = dw;
+	*out_h = dh;
+	return 0;
+}
+
+int32_t
+renku_mc_capture_special_window(int32_t kind, int32_t max_w, int32_t max_h,
+	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h,
+	float* out_x, float* out_y, float* out_fw, float* out_fh)
+{
+	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
+		|| max_w < 32 || max_h < 32 || out_cap <= 0) {
+		return -1;
+	}
+	int32 ws = current_workspace();
+	int32* tokens = nullptr;
+	int32 count = 0;
+	if (BPrivate::get_window_order(ws, &tokens, &count) != B_OK
+		|| tokens == nullptr || count <= 0) {
+		free(tokens);
+		return -2;
+	}
+
+	int32 foundToken = -1;
+	float fx = 0.0f, fy = 0.0f, fw = 0.0f, fh = 0.0f;
+	for (int32 i = 0; i < count; i++) {
+		client_window_info* info = get_window_info(tokens[i]);
+		if (info == nullptr)
+			continue;
+		bool match = false;
+		if (kind == 0) {
+			// Tracker Desktop wallpaper window
+			match = (info->tab_height <= 0.0f && info->border_size <= 0.0f
+				&& std::strcmp(info->name, "Desktop") == 0);
+		} else if (kind == 1 && be_roster != nullptr) {
+			app_info ai;
+			if (be_roster->GetRunningAppInfo(info->team, &ai) == B_OK) {
+				match = (std::strcmp(ai.signature, "application/x-vnd.Be-TSKB") == 0
+					|| std::strcmp(ai.signature, "application/x-vnd.RenkuOS-Deskbar") == 0);
+			}
+		}
+		if (match) {
+			foundToken = info->server_token;
+			float b = info->border_size > 0.0f ? info->border_size : 0.0f;
+			float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
+			fx = static_cast<float>(info->window_left) - b;
+			fy = static_cast<float>(info->window_top) - b - t;
+			fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
+			fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
+			free(info);
+			break;
+		}
+		free(info);
+	}
+	free(tokens);
+
+	if (foundToken < 0)
+		return -3;
+	if (out_x != nullptr)
+		*out_x = fx;
+	if (out_y != nullptr)
+		*out_y = fy;
+	if (out_fw != nullptr)
+		*out_fw = fw;
+	if (out_fh != nullptr)
+		*out_fh = fh;
+
+	return renku_mc_capture_window_preview(foundToken, max_w, max_h, out_bgra,
+		out_cap, out_w, out_h);
 }
 
 } // extern "C"

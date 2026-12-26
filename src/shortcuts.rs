@@ -68,6 +68,32 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
         },
         ShortcutBinding {
+            display_keys: "Ctrl+Left",
+            command_display: format!("{bin_path} --switch-workspace left"),
+            argv: vec![
+                bin_path.to_string(),
+                "--switch-workspace".to_string(),
+                "left".to_string(),
+            ],
+            match_substr: "RenkuMissionControl --switch-workspace left".to_string(),
+            key_code: HAIKU_KEY_LEFT,
+            required_mods: HAIKU_MOD_CONTROL,
+            forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
+        },
+        ShortcutBinding {
+            display_keys: "Ctrl+Right",
+            command_display: format!("{bin_path} --switch-workspace right"),
+            argv: vec![
+                bin_path.to_string(),
+                "--switch-workspace".to_string(),
+                "right".to_string(),
+            ],
+            match_substr: "RenkuMissionControl --switch-workspace right".to_string(),
+            key_code: HAIKU_KEY_RIGHT,
+            required_mods: HAIKU_MOD_CONTROL,
+            forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
+        },
+        ShortcutBinding {
             display_keys: "Ctrl+Alt+Left",
             command_display: format!("{bin_path} --snap left"),
             argv: vec![bin_path.to_string(), "--snap".to_string(), "left".to_string()],
@@ -147,9 +173,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defines_f3_ctrl_up_and_four_snap_shortcuts_with_disjoint_modifiers() {
+    fn defines_f3_ctrl_up_workspace_switch_and_four_snap_shortcuts_with_disjoint_modifiers() {
         let bindings = default_mission_control_shortcuts("/boot/system/apps/RenkuMissionControl");
-        assert_eq!(bindings.len(), 6);
+        assert_eq!(bindings.len(), 8);
         for b in &bindings {
             assert_eq!(b.required_mods & b.forbidden_mods, 0, "overlap on {}", b.display_keys);
             assert!(!b.argv.is_empty());
@@ -162,9 +188,25 @@ mod tests {
         assert_eq!(bindings[1].key_code, HAIKU_KEY_UP);
         assert_eq!(bindings[1].required_mods, HAIKU_MOD_CONTROL);
 
-        assert_eq!(bindings[2].display_keys, "Ctrl+Alt+Left");
+        assert_eq!(bindings[2].display_keys, "Ctrl+Left");
+        assert_eq!(bindings[2].key_code, HAIKU_KEY_LEFT);
+        assert_eq!(bindings[2].required_mods, HAIKU_MOD_CONTROL);
         assert_eq!(
             bindings[2].argv,
+            vec!["/boot/system/apps/RenkuMissionControl", "--switch-workspace", "left"]
+        );
+
+        assert_eq!(bindings[3].display_keys, "Ctrl+Right");
+        assert_eq!(bindings[3].key_code, HAIKU_KEY_RIGHT);
+        assert_eq!(bindings[3].required_mods, HAIKU_MOD_CONTROL);
+        assert_eq!(
+            bindings[3].argv,
+            vec!["/boot/system/apps/RenkuMissionControl", "--switch-workspace", "right"]
+        );
+
+        assert_eq!(bindings[4].display_keys, "Ctrl+Alt+Left");
+        assert_eq!(
+            bindings[4].argv,
             vec!["/boot/system/apps/RenkuMissionControl", "--snap", "left"]
         );
     }

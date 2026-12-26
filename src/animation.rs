@@ -8,11 +8,19 @@
 #![forbid(unsafe_code)]
 
 use crate::expose_layout::Rect;
-use keyframe::functions::{EaseInOutCubic, EaseInOutQuad, EaseOutCubic, Hold, Linear};
+use keyframe::functions::{EaseInOutCubic, EaseInOutQuad, EaseOutCubic, EaseOutQuint, Hold, Linear};
 use keyframe::{AnimationSequence, ease, keyframes};
 
 pub const ENTER_DURATION_SECS: f32 = 0.24;
 pub const EXIT_DURATION_SECS: f32 = 0.17;
+/// macOS-style fluid workspace slide duration (280 ms with EaseOutQuint deceleration).
+pub const WORKSPACE_SLIDE_DURATION_SECS: f32 = 0.28;
+/// Elastic rubber-band edge bounce duration when swiping past Space 1 or last Space.
+pub const WORKSPACE_BOUNCE_DURATION_SECS: f32 = 0.20;
+/// Dark macOS Space separator gutter between outgoing and incoming workspaces.
+pub const SPACE_GUTTER_PX: f32 = 28.0;
+/// Peak pixel displacement during elastic boundary rubber-band bounce.
+pub const SPACE_BOUNCE_PEAK_PX: f32 = 54.0;
 pub const MAX_VIGNETTE_ALPHA: f32 = 0.42;
 /// Cap per-frame delta so a single GPU upload or compositor hiccup never
 /// teleports the enter/exit morph across the screen in one jump, while keeping
@@ -279,6 +287,228 @@ pub fn lerp_rgb(from: u32, to: u32, t: f32) -> u32 {
     (mix_ch(16) << 16) | (mix_ch(8) << 8) | mix_ch(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlidePose {
+    /// Normalized eased progress in `0.0..=1.0`.
+    pub progress: f32,
+    /// Outgoing workspace X/Y translation in logical pixels.
+    pub outgoing_dx: f32,
+    pub outgoing_dy: f32,
+    /// Subtle Exposé parallax scale (`1.0 -> 0.94`) and opacity (`1.0 -> 0.25`) for outgoing cards.
+    pub outgoing_scale: f32,
+    pub outgoing_alpha: f32,
+    /// Incoming workspace X/Y translation in logical pixels (`0.0` when settled).
+    pub incoming_dx: f32,
+    pub incoming_dy: f32,
+    /// Subtle Exposé parallax scale (`0.94 -> 1.0`) and opacity (`0.25 -> 1.0`) for incoming cards.
+    pub incoming_scale: f32,
+    pub incoming_alpha: f32,
+    /// Smooth interpolation factor for the `#FFCB00` active workspace ring (`0.0..=1.0`).
+    pub ring_t: f32,
+    pub is_bouncing: bool,
+    pub finished: bool,
+}
+
+/// Keyframe-powered macOS-style horizontal/vertical workspace slide & elastic
+/// boundary rubber-band bounce timeline.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSlideTimeline {
+    dir_x: f32,
+    dir_y: f32,
+    screen_w: f32,
+    screen_h: f32,
+    elapsed_secs: f32,
+    reduce_motion: bool,
+    warmup_frames: u8,
+    bouncing: bool,
+    finished: bool,
+    last_pose: SlidePose,
+}
+
+impl WorkspaceSlideTimeline {
+    pub fn new_slide(
+        dir_x: f32,
+        dir_y: f32,
+        screen_w: f32,
+        screen_h: f32,
+        reduce_motion: bool,
+        warmup_frames: u8,
+    ) -> Self {
+        let mut tl = Self {
+            dir_x,
+            dir_y,
+            screen_w: screen_w.max(1.0),
+            screen_h: screen_h.max(1.0),
+            elapsed_secs: 0.0,
+            reduce_motion,
+            warmup_frames: if reduce_motion { 0 } else { warmup_frames },
+            bouncing: false,
+            finished: reduce_motion,
+            last_pose: SlidePose {
+                progress: 0.0,
+                outgoing_dx: 0.0,
+                outgoing_dy: 0.0,
+                outgoing_scale: 1.0,
+                outgoing_alpha: 1.0,
+                incoming_dx: 0.0,
+                incoming_dy: 0.0,
+                incoming_scale: 1.0,
+                incoming_alpha: 1.0,
+                ring_t: 0.0,
+                is_bouncing: false,
+                finished: reduce_motion,
+            },
+        };
+        tl.last_pose = tl.eval_slide(if reduce_motion { 1.0 } else { 0.0 });
+        tl
+    }
+
+    pub fn new_bounce(dir_x: f32, dir_y: f32, reduce_motion: bool, warmup_frames: u8) -> Self {
+        let mut tl = Self {
+            dir_x,
+            dir_y,
+            screen_w: 1.0,
+            screen_h: 1.0,
+            elapsed_secs: 0.0,
+            reduce_motion,
+            warmup_frames: if reduce_motion { 0 } else { warmup_frames },
+            bouncing: true,
+            finished: reduce_motion,
+            last_pose: SlidePose {
+                progress: 0.0,
+                outgoing_dx: 0.0,
+                outgoing_dy: 0.0,
+                outgoing_scale: 1.0,
+                outgoing_alpha: 1.0,
+                incoming_dx: 0.0,
+                incoming_dy: 0.0,
+                incoming_scale: 1.0,
+                incoming_alpha: 1.0,
+                ring_t: 1.0,
+                is_bouncing: true,
+                finished: reduce_motion,
+            },
+        };
+        tl.last_pose = tl.eval_bounce(if reduce_motion { 1.0 } else { 0.0 });
+        tl
+    }
+
+    pub fn current_pose(&self) -> SlidePose {
+        self.last_pose
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.finished && !self.reduce_motion
+    }
+
+    pub fn is_bouncing(&self) -> bool {
+        self.bouncing
+    }
+
+    /// Evaluates a deterministic normalized pose at `u` in `0.0..=1.0` (used by
+    /// visual audit preview hooks).
+    pub fn sample_at(&self, u: f32) -> SlidePose {
+        let u_clamped = u.clamp(0.0, 1.0);
+        if self.bouncing {
+            self.eval_bounce(u_clamped)
+        } else {
+            self.eval_slide(u_clamped)
+        }
+    }
+
+    pub fn advance(&mut self, dt_secs: f32) -> SlidePose {
+        if self.finished || self.reduce_motion {
+            self.finished = true;
+            self.last_pose = if self.bouncing {
+                self.eval_bounce(1.0)
+            } else {
+                self.eval_slide(1.0)
+            };
+            return self.last_pose;
+        }
+        if self.warmup_frames > 0 {
+            self.warmup_frames -= 1;
+            self.last_pose = if self.bouncing {
+                self.eval_bounce(0.0)
+            } else {
+                self.eval_slide(0.0)
+            };
+            return self.last_pose;
+        }
+        let dt = dt_secs.clamp(0.0, MAX_FRAME_DT_SECS);
+        self.elapsed_secs += dt;
+        let duration = if self.bouncing {
+            WORKSPACE_BOUNCE_DURATION_SECS
+        } else {
+            WORKSPACE_SLIDE_DURATION_SECS
+        };
+        let u = (self.elapsed_secs / duration).clamp(0.0, 1.0);
+        if u >= 1.0 {
+            self.finished = true;
+        }
+        self.last_pose = if self.bouncing {
+            self.eval_bounce(u)
+        } else {
+            self.eval_slide(u)
+        };
+        self.last_pose
+    }
+
+    fn eval_slide(&self, u: f32) -> SlidePose {
+        let finished = self.finished || u >= 1.0;
+        let eased = if finished {
+            1.0
+        } else {
+            ease(EaseOutQuint, 0.0f32, 1.0f32, u)
+        };
+        let span_x = self.screen_w + SPACE_GUTTER_PX;
+        let span_y = self.screen_h + SPACE_GUTTER_PX;
+        let outgoing_dx = -self.dir_x * span_x * eased;
+        let outgoing_dy = -self.dir_y * span_y * eased;
+        let incoming_dx = self.dir_x * span_x * (1.0 - eased);
+        let incoming_dy = self.dir_y * span_y * (1.0 - eased);
+        SlidePose {
+            progress: eased,
+            outgoing_dx,
+            outgoing_dy,
+            outgoing_scale: 1.0 - 0.06 * eased,
+            outgoing_alpha: 1.0 - 0.75 * eased,
+            incoming_dx,
+            incoming_dy,
+            incoming_scale: 0.94 + 0.06 * eased,
+            incoming_alpha: 0.25 + 0.75 * eased,
+            ring_t: eased,
+            is_bouncing: false,
+            finished,
+        }
+    }
+
+    fn eval_bounce(&self, u: f32) -> SlidePose {
+        let finished = self.finished || u >= 1.0;
+        let wave = if finished || u <= 0.0 {
+            0.0
+        } else {
+            (std::f32::consts::PI * u).sin() * (1.0 - 0.35 * u) * SPACE_BOUNCE_PEAK_PX
+        };
+        let dx = -self.dir_x * wave;
+        let dy = -self.dir_y * wave;
+        SlidePose {
+            progress: u,
+            outgoing_dx: dx,
+            outgoing_dy: dy,
+            outgoing_scale: 1.0,
+            outgoing_alpha: 1.0,
+            incoming_dx: dx,
+            incoming_dy: dy,
+            incoming_scale: 1.0,
+            incoming_alpha: 1.0,
+            ring_t: 1.0,
+            is_bouncing: true,
+            finished,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,7 +628,7 @@ mod tests {
             frames += 1;
         }
         assert_eq!(tl.phase(), TimelinePhase::Open);
-        assert!(frames >= 10 && frames <= 24, "expected smooth multi-frame glide, got {frames}");
+        assert!((10..=24).contains(&frames), "expected smooth multi-frame glide, got {frames}");
     }
 
     #[test]
@@ -416,5 +646,50 @@ mod tests {
         assert_eq!(lerp_rgb(0x804020, 0x000000, 0.5), 0x402010);
         assert_eq!(lerp_rgb(0x336698, 0x000000, -0.5), 0x336698);
         assert_eq!(lerp_rgb(0x336698, 0x000000, 2.0), 0x000000);
+    }
+
+    #[test]
+    fn workspace_slide_timeline_glides_smoothly_with_gutter_and_bounces_at_edges() {
+        // Slide right (+1, 0) on 2048x1280 screen
+        let mut slide = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 2048.0, 1280.0, false, 0);
+        let start = slide.current_pose();
+        assert!(!start.finished);
+        assert!((start.outgoing_dx - 0.0).abs() < 0.01);
+        assert!(start.incoming_dx > 2048.0, "incoming starts off right edge + gutter");
+
+        let mut mid = start;
+        for _ in 0..6 {
+            mid = slide.advance(0.016);
+        }
+        assert!(!mid.finished);
+        assert!(mid.outgoing_dx < -400.0 && mid.outgoing_dx > -2048.0);
+        assert!(mid.incoming_dx > 0.0 && mid.incoming_dx < 1800.0);
+        // Constant gutter spacing between outgoing right edge and incoming left edge
+        let gap = mid.incoming_dx - (mid.outgoing_dx + 2048.0);
+        assert!((gap - SPACE_GUTTER_PX).abs() < 0.5, "gutter={gap}");
+
+        let mut end = mid;
+        for _ in 0..30 {
+            end = slide.advance(0.016);
+        }
+        assert!(end.finished);
+        assert!((end.incoming_dx - 0.0).abs() < 0.01);
+        assert!((end.ring_t - 1.0).abs() < 0.01);
+
+        // Elastic boundary rubber-band bounce at left edge (-1, 0)
+        let mut bounce = WorkspaceSlideTimeline::new_bounce(-1.0, 0.0, false, 0);
+        let b_mid = bounce.advance(0.08);
+        assert!(b_mid.is_bouncing);
+        assert!(b_mid.outgoing_dx > 10.0, "bouncing left edge shifts content right, got {}", b_mid.outgoing_dx);
+        let mut b_end = b_mid;
+        for _ in 0..20 {
+            b_end = bounce.advance(0.016);
+        }
+        assert!(b_end.finished);
+        assert!(b_end.outgoing_dx.abs() < 0.01);
+
+        // Reduce motion snaps immediately
+        let mut rm = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 2048.0, 1280.0, true, 0);
+        assert!(rm.advance(0.0).finished);
     }
 }

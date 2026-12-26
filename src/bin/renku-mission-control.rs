@@ -11,14 +11,16 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnimationExt, App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    point, px, rgb, rgba, size,
+    MouseUpEvent, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Window, WindowBounds,
+    WindowKind, WindowOptions, div, img, point, px, rgb, rgba, size,
 };
+use gpui_renku::WindowFlags;
 use image::{Frame, RgbaImage};
 use renku_kit::HaikuTheme;
 use renku_mission_control::animation::{
-    MissionTimeline, TimelinePhase, TimelinePose, interpolate_rect, lerp_rgb,
+    MissionTimeline, SlidePose, TimelinePhase, TimelinePose, WorkspaceSlideTimeline,
+    interpolate_rect, lerp_rgb,
 };
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
@@ -31,18 +33,21 @@ use renku_mission_control::instance::{ToggleAction, pid_file_path, toggle_acquir
 use renku_mission_control::shortcuts;
 use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
 use renku_mission_control::workspaces::{
-    StripDropTarget, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
-    hit_test_strip_drop,
+    StripDropTarget, SwitchDirection, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
+    hit_test_strip_drop, slide_vector_for_transition, step_workspace,
 };
 use smallvec::smallvec;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 const DRAG_THRESHOLD_PX: f32 = 8.0;
 const PREVIEW_MAX_W: u32 = 640;
 const PREVIEW_MAX_H: u32 = 420;
+const SPACE_BACKDROP_HEX: u32 = 0x0B0E14;
+const SWIPE_SCROLL_THRESHOLD: f32 = 1.6;
+const SWIPE_COOLDOWN_MS: u64 = 320;
 
 #[derive(Clone)]
 struct WindowVisual {
@@ -245,7 +250,18 @@ fn capture_initial_snapshot(
     }
 }
 
+struct WorkspaceSlideState {
+    from_ws: usize,
+    to_ws: usize,
+    outgoing_slots: Vec<ExposeSlot>,
+    timeline: WorkspaceSlideTimeline,
+    pose: SlidePose,
+    last_frame_at: Instant,
+    frozen_progress: Option<f32>,
+}
+
 struct MissionControlView {
+    platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
     palette: Palette,
     catalog: Catalog,
     metrics: DesktopMetrics,
@@ -261,6 +277,9 @@ struct MissionControlView {
     drag: Option<DragState>,
     timeline: MissionTimeline,
     pose: TimelinePose,
+    slide: Option<WorkspaceSlideState>,
+    scroll_swipe_accum: f32,
+    last_swipe_at: Instant,
     last_frame_at: Instant,
     started_at: Instant,
     trace_enabled: bool,
@@ -278,6 +297,7 @@ impl Drop for MissionControlView {
 }
 
 struct MissionControlConfig {
+    platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
     force_dark: Option<bool>,
     reduce_motion: bool,
     keep_open: bool,
@@ -316,6 +336,7 @@ impl MissionControlView {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let mut view = Self {
+            platform: config.platform,
             palette,
             catalog,
             metrics: snapshot.metrics,
@@ -331,6 +352,9 @@ impl MissionControlView {
             drag: None,
             timeline,
             pose,
+            slide: None,
+            scroll_swipe_accum: 0.0,
+            last_swipe_at: now - Duration::from_secs(1),
             last_frame_at: now,
             started_at: now,
             trace_enabled,
@@ -350,6 +374,31 @@ impl MissionControlView {
             });
             view.selected_idx = active_pos.or(Some(0));
         }
+
+        // Install native IPC filter so Ctrl+Left/Right shortcuts and 4-finger
+        // trackpad swipes smoothly slide workspaces inside the live Exposé view.
+        bridge::install_ipc_filter();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                let Some((dx, dy)) = bridge::poll_workspace_switch_ipc() else {
+                    continue;
+                };
+                let Some(dir) = SwitchDirection::from_delta(dx, dy) else {
+                    continue;
+                };
+                let res = this.update_in(cx, |view, window, cx| {
+                    view.step_workspace_dir(dir, window, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         view
     }
 
@@ -408,7 +457,7 @@ impl MissionControlView {
         }
     }
 
-    fn begin_exit(&mut self, focus_token: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_exit(&mut self, focus_token: Option<i32>, _window: &mut Window, cx: &mut Context<Self>) {
         if self.keep_open && focus_token.is_none() {
             // Allow Esc to close even in --keep-open mode.
         }
@@ -418,8 +467,6 @@ impl MissionControlView {
         if self.reduce_motion {
             self.pose = self.timeline.advance(0.0);
             self.finish_dismiss_if_ready(cx);
-        } else {
-            window.request_animation_frame();
         }
         cx.notify();
     }
@@ -441,8 +488,24 @@ impl MissionControlView {
         if ws >= self.grid.total() || ws == self.active_workspace {
             return;
         }
+        let from_ws = self.active_workspace;
+        let outgoing_slots = self.slots.clone();
         self.active_workspace = ws;
         bridge::activate_workspace(ws);
+        // Adapt cleanly if the target workspace uses a different screen resolution.
+        let updated_metrics = bridge::query_desktop_metrics();
+        if (updated_metrics.screen.w - self.metrics.screen.w).abs() >= 1.0
+            || (updated_metrics.screen.h - self.metrics.screen.h).abs() >= 1.0
+        {
+            self.metrics = updated_metrics;
+            self.platform.set_window_frame(
+                window.window_handle(),
+                0.0,
+                0.0,
+                updated_metrics.screen.w.round() as u32,
+                updated_metrics.screen.h.round() as u32,
+            );
+        }
         // Capture any newly available live previews for this workspace.
         if let Some(list) = self.windows_by_ws.get(ws) {
             for win in list {
@@ -463,15 +526,96 @@ impl MissionControlView {
         }
         self.recompute_layouts();
         self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
-        // Play a crisp enter animation for the newly selected workspace's cards.
-        self.timeline =
-            MissionTimeline::new_immediate(self.strip_layout.strip_rect.h, self.reduce_motion);
-        self.last_frame_at = Instant::now();
-        self.pose = self.timeline.current_pose();
-        if self.timeline.is_animating() {
-            window.request_animation_frame();
+
+        // Launch a fluid macOS-style horizontal/vertical workspace slide across
+        // the Exposé viewport and glide the active workspace ring in the top bar.
+        if self.reduce_motion {
+            self.slide = None;
+        } else {
+            let (dir_x, dir_y) = slide_vector_for_transition(self.grid, from_ws, ws);
+            let tl = WorkspaceSlideTimeline::new_slide(
+                dir_x,
+                dir_y,
+                self.metrics.screen.w,
+                self.metrics.screen.h,
+                false,
+                0,
+            );
+            let pose = tl.current_pose();
+            self.slide = Some(WorkspaceSlideState {
+                from_ws,
+                to_ws: ws,
+                outgoing_slots,
+                timeline: tl,
+                pose,
+                last_frame_at: Instant::now(),
+                frozen_progress: None,
+            });
         }
+        let _ = window;
         cx.notify();
+    }
+
+    fn step_workspace_dir(
+        &mut self,
+        dir: SwitchDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(next_ws) = step_workspace(self.grid, self.active_workspace, dir) {
+            self.switch_workspace(next_ws, window, cx);
+        } else if !self.reduce_motion {
+            // Elastic macOS rubber-band edge bounce at Space 1 or last Space.
+            let tl = WorkspaceSlideTimeline::new_bounce(
+                dir.dx() as f32,
+                dir.dy() as f32,
+                false,
+                0,
+            );
+            let pose = tl.current_pose();
+            self.slide = Some(WorkspaceSlideState {
+                from_ws: self.active_workspace,
+                to_ws: self.active_workspace,
+                outgoing_slots: Vec::new(),
+                timeline: tl,
+                pose,
+                last_frame_at: Instant::now(),
+                frozen_progress: None,
+            });
+            let _ = window;
+            cx.notify();
+        }
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dx = match event.delta {
+            ScrollDelta::Lines(p) => p.x,
+            ScrollDelta::Pixels(p) => f32::from(p.x) / 36.0,
+        };
+        if dx.abs() < 0.05 {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_swipe_at) < Duration::from_millis(SWIPE_COOLDOWN_MS) {
+            return;
+        }
+        // Reset accumulator if swipe direction reverses.
+        if (self.scroll_swipe_accum > 0.0 && dx < 0.0)
+            || (self.scroll_swipe_accum < 0.0 && dx > 0.0)
+        {
+            self.scroll_swipe_accum = 0.0;
+        }
+        self.scroll_swipe_accum += dx;
+        if self.scroll_swipe_accum.abs() >= SWIPE_SCROLL_THRESHOLD {
+            let dir = if self.scroll_swipe_accum < 0.0 {
+                SwitchDirection::Right
+            } else {
+                SwitchDirection::Left
+            };
+            self.scroll_swipe_accum = 0.0;
+            self.last_swipe_at = now;
+            self.step_workspace_dir(dir, window, cx);
+        }
     }
 
     fn resize_grid(&mut self, new_cols: usize, new_rows: usize, cx: &mut Context<Self>) -> bool {
@@ -591,6 +735,30 @@ impl MissionControlView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform;
+        if ctrl {
+            match key {
+                "left" => {
+                    self.step_workspace_dir(SwitchDirection::Left, window, cx);
+                    return;
+                }
+                "right" => {
+                    self.step_workspace_dir(SwitchDirection::Right, window, cx);
+                    return;
+                }
+                "up" => {
+                    self.begin_exit(None, window, cx);
+                    return;
+                }
+                "down" => {
+                    self.step_workspace_dir(SwitchDirection::Down, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
             "escape" | "f3" => {
                 self.begin_exit(None, window, cx);
@@ -722,14 +890,19 @@ impl MissionControlView {
                 1.0
             };
 
-            let border_color_rgba = if is_drop || tile.is_active {
+            let slide_ring_active = self
+                .slide
+                .as_ref()
+                .is_some_and(|s| !s.pose.is_bouncing && !s.pose.finished && s.from_ws != s.to_ws);
+            let show_static_gold = is_drop || (tile.is_active && !slide_ring_active);
+            let border_color_rgba = if show_static_gold {
                 rgb_alpha(HAIKU_GOLD_HEX, 1.0)
             } else if is_hovered {
                 p.thumb_hover_border_rgba
             } else {
                 p.thumb_inactive_border_rgba
             };
-            let border_w = if is_drop || tile.is_active { 2.5 } else { 1.0 };
+            let border_w = if show_static_gold { 2.5 } else { 1.0 };
 
             let mut thumb = div()
                 .relative()
@@ -894,30 +1067,54 @@ impl MissionControlView {
             }
 
             let extra_h = if compact { 0.0 } else { 20.0 };
-            let slot_node: gpui::AnyElement = if self.timeline.is_animating() {
-                slot_inner
-                    .left(px(tile_x))
-                    .top(px(tile_y))
-                    .w(px(tile_w))
-                    .h(px(tile_h + extra_h))
-                    .into_any_element()
-            } else {
-                slot_inner
-                    .with_spring(
-                        ("mc-ws-spring", ws_idx),
-                        spring,
-                        move |el, scale| {
-                            let lift = (scale - 1.0) * 28.0;
-                            el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
-                                .top(px(tile_y - lift))
-                                .w(px(tile_w * scale))
-                                .h(px((tile_h + extra_h) * scale))
-                        },
-                    )
-                    .into_any_element()
-            };
+            let slot_node: gpui::AnyElement =
+                if self.timeline.is_animating() || self.slide.is_some() {
+                    slot_inner
+                        .left(px(tile_x))
+                        .top(px(tile_y))
+                        .w(px(tile_w))
+                        .h(px(tile_h + extra_h))
+                        .into_any_element()
+                } else {
+                    slot_inner
+                        .with_spring(
+                            ("mc-ws-spring", ws_idx),
+                            spring,
+                            move |el, scale| {
+                                let lift = (scale - 1.0) * 28.0;
+                                el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
+                                    .top(px(tile_y - lift))
+                                    .w(px(tile_w * scale))
+                                    .h(px((tile_h + extra_h) * scale))
+                            },
+                        )
+                        .into_any_element()
+                };
 
             bar = bar.child(slot_node);
+        }
+
+        // Gliding golden Haiku active selection ring while sliding workspaces
+        if let Some(slide) = &self.slide
+            && !slide.pose.is_bouncing
+            && slide.from_ws != slide.to_ws
+            && let (Some(from_tile), Some(to_tile)) = (
+                self.strip_layout.tiles.get(slide.from_ws),
+                self.strip_layout.tiles.get(slide.to_ws),
+            )
+        {
+            let r = interpolate_rect(from_tile.rect, to_tile.rect, slide.pose.ring_t);
+            bar = bar.child(
+                div()
+                    .absolute()
+                    .left(px(r.x))
+                    .top(px(r.y))
+                    .w(px(r.w))
+                    .h(px(r.h))
+                    .rounded(px(3.0))
+                    .border(px(2.5))
+                    .border_color(rgb(HAIKU_GOLD_HEX)),
+            );
         }
 
         // Quick `+` add-column / drop-to-create button beside the grid
@@ -1125,6 +1322,52 @@ impl MissionControlView {
             ))
     }
 
+    fn render_sliding_outgoing_cards(&self, slide: &WorkspaceSlideState) -> Vec<gpui::AnyElement> {
+        let p = &self.palette;
+        let dx = slide.pose.outgoing_dx;
+        let dy = slide.pose.outgoing_dy;
+        let scale = slide.pose.outgoing_scale;
+        let alpha = slide.pose.outgoing_alpha;
+        let mut out = Vec::with_capacity(slide.outgoing_slots.len());
+        for slot in &slide.outgoing_slots {
+            let Some(vis) = self.visuals.get(&slot.token) else {
+                continue;
+            };
+            let w = slot.slot_rect.w * scale;
+            let h = slot.slot_rect.h * scale;
+            let x = slot.slot_rect.x + dx + (slot.slot_rect.w - w) * 0.5;
+            let y = slot.slot_rect.y + dy + (slot.slot_rect.h - h) * 0.5;
+            let body: gpui::AnyElement = if let Some(preview_img) = vis.preview.clone() {
+                img(ImageSource::Render(preview_img))
+                    .w_full()
+                    .h_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .h_full()
+                    .bg(rgb(p.card_fallback_bg))
+                    .border_1()
+                    .border_color(rgb(p.card_fallback_border))
+                    .into_any_element()
+            };
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(3.0))
+                    .overflow_hidden()
+                    .opacity(alpha)
+                    .child(body)
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
     fn render_window_cards(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let p = &self.palette;
         let dragging_token = self
@@ -1132,6 +1375,16 @@ impl MissionControlView {
             .as_ref()
             .filter(|d| d.active)
             .map(|d| d.token);
+        let (slide_dx, slide_dy, slide_scale, slide_alpha, is_sliding) = match &self.slide {
+            Some(s) => (
+                s.pose.incoming_dx,
+                s.pose.incoming_dy,
+                s.pose.incoming_scale,
+                s.pose.incoming_alpha,
+                true,
+            ),
+            None => (0.0, 0.0, 1.0, 1.0, false),
+        };
 
         let mut elements = Vec::with_capacity(self.slots.len());
         for (idx, slot) in self.slots.iter().enumerate() {
@@ -1318,12 +1571,17 @@ impl MissionControlView {
                 .child(div().w_full().flex_1().child(card_body))
                 .child(pill);
 
-            let card = if self.timeline.is_animating() {
+            let card = if self.timeline.is_animating() || is_sliding {
+                let w = base_rect.w * slide_scale;
+                let h = base_rect.h * slide_scale;
+                let x = base_rect.x + slide_dx + (base_rect.w - w) * 0.5;
+                let y = base_rect.y + slide_dy + (base_rect.h - h) * 0.5;
                 card_el
-                    .left(px(base_rect.x))
-                    .top(px(base_rect.y))
-                    .w(px(base_rect.w))
-                    .h(px(base_rect.h + 36.0))
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h + 36.0))
+                    .opacity(if is_dragged_source { 0.35 } else { slide_alpha })
                     .into_any_element()
             } else {
                 card_el
@@ -1342,14 +1600,14 @@ impl MissionControlView {
         elements
     }
 
-    fn render_empty_state(&self) -> impl IntoElement {
+    fn render_empty_state(&self, offset_x: f32, offset_y: f32, alpha_mul: f32) -> impl IntoElement {
         let p = &self.palette;
-        let alpha = self.pose.pill_alpha;
+        let alpha = self.pose.pill_alpha * alpha_mul;
         let strip_h = self.strip_layout.strip_rect.h;
         div()
             .absolute()
-            .left(px(0.0))
-            .top(px(strip_h))
+            .left(px(offset_x))
+            .top(px(strip_h + offset_y))
             .w(px(self.metrics.screen.w))
             .h(px((self.metrics.screen.h - strip_h).max(200.0)))
             .flex()
@@ -1472,6 +1730,27 @@ impl Render for MissionControlView {
             }
         }
 
+        // Advance fluid workspace slide / elastic boundary bounce timeline.
+        let mut clear_slide = false;
+        if let Some(slide) = self.slide.as_mut() {
+            if let Some(frozen) = slide.frozen_progress {
+                slide.pose = slide.timeline.sample_at(frozen);
+            } else {
+                let now = Instant::now();
+                let dt = now.duration_since(slide.last_frame_at).as_secs_f32();
+                slide.last_frame_at = now;
+                slide.pose = slide.timeline.advance(dt);
+                if slide.timeline.is_animating() {
+                    window.request_animation_frame();
+                } else {
+                    clear_slide = true;
+                }
+            }
+        }
+        if clear_slide {
+            self.slide = None;
+        }
+
         let p = &self.palette;
         let is_dragging = self.drag.as_ref().is_some_and(|d| d.active);
         let hint_text = if is_dragging {
@@ -1498,6 +1777,7 @@ impl Render for MissionControlView {
             .overflow_hidden()
             .bg(rgb(backdrop_rgb))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_down(
@@ -1510,8 +1790,29 @@ impl Render for MissionControlView {
                 }),
             );
 
+        // Render outgoing sliding workspace cards if mid-transition.
+        if let Some(slide) = &self.slide
+            && !slide.pose.is_bouncing
+        {
+            if slide.outgoing_slots.is_empty() {
+                root = root.child(self.render_empty_state(
+                    slide.pose.outgoing_dx,
+                    slide.pose.outgoing_dy,
+                    slide.pose.outgoing_alpha,
+                ));
+            } else {
+                for card in self.render_sliding_outgoing_cards(slide) {
+                    root = root.child(card);
+                }
+            }
+        }
+
+        let (in_dx, in_dy, in_alpha) = match &self.slide {
+            Some(s) => (s.pose.incoming_dx, s.pose.incoming_dy, s.pose.incoming_alpha),
+            None => (0.0, 0.0, 1.0),
+        };
         if self.slots.is_empty() {
-            root = root.child(self.render_empty_state());
+            root = root.child(self.render_empty_state(in_dx, in_dy, in_alpha));
         } else {
             for card in self.render_window_cards(cx) {
                 root = root.child(card);
@@ -1551,6 +1852,612 @@ impl Render for MissionControlView {
 
         root
     }
+}
+
+struct IncomingWindowLayer {
+    frame: Rect,
+    image: Option<Arc<RenderImage>>,
+    title: String,
+    is_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpaceSwitchPhase {
+    Warmup(u8),
+    WaitingForTarget,
+    Animating,
+    Done,
+}
+
+struct SpaceSwitchConfig {
+    platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
+    grid: WorkspaceGrid,
+    from_ws: usize,
+    target_ws: Option<usize>,
+    dir: SwitchDirection,
+    metrics: DesktopMetrics,
+    from_screen: Option<Arc<RenderImage>>,
+    wallpaper: Option<Arc<RenderImage>>,
+    deskbar: Option<(Arc<RenderImage>, Rect)>,
+    palette: Palette,
+    catalog: Catalog,
+    reduce_motion: bool,
+    keep_open: bool,
+    preview_progress: Option<f32>,
+}
+
+/// Fullscreen macOS-style Space Slide / Elastic Edge Bounce overlay launched
+/// via `--switch-workspace left|right|up|down` when native `app_server`
+/// Compositor workspace slide is not active.
+struct SpaceSwitchView {
+    platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
+    grid: WorkspaceGrid,
+    from_ws: usize,
+    target_ws: Option<usize>,
+    metrics: DesktopMetrics,
+    from_screen: Option<Arc<RenderImage>>,
+    wallpaper: Option<Arc<RenderImage>>,
+    deskbar: Option<(Arc<RenderImage>, Rect)>,
+    incoming_windows: Vec<IncomingWindowLayer>,
+    palette: Palette,
+    catalog: Catalog,
+    timeline: WorkspaceSlideTimeline,
+    pose: SlidePose,
+    phase: SpaceSwitchPhase,
+    last_frame_at: Instant,
+    reduce_motion: bool,
+    keep_open: bool,
+    preview_progress: Option<f32>,
+    focus_handle: FocusHandle,
+}
+
+impl SpaceSwitchView {
+    fn new(cfg: SpaceSwitchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let timeline = if let Some(next_ws) = cfg.target_ws {
+            let (dx, dy) = slide_vector_for_transition(cfg.grid, cfg.from_ws, next_ws);
+            WorkspaceSlideTimeline::new_slide(
+                dx,
+                dy,
+                cfg.metrics.screen.w,
+                cfg.metrics.screen.h,
+                cfg.reduce_motion,
+                0,
+            )
+        } else {
+            WorkspaceSlideTimeline::new_bounce(
+                cfg.dir.dx() as f32,
+                cfg.dir.dy() as f32,
+                cfg.reduce_motion,
+                0,
+            )
+        };
+        let pose = if let Some(u) = cfg.preview_progress {
+            timeline.sample_at(u)
+        } else {
+            timeline.current_pose()
+        };
+
+        let mut view = Self {
+            platform: cfg.platform,
+            grid: cfg.grid,
+            from_ws: cfg.from_ws,
+            target_ws: cfg.target_ws,
+            metrics: cfg.metrics,
+            from_screen: cfg.from_screen,
+            wallpaper: cfg.wallpaper,
+            deskbar: cfg.deskbar,
+            incoming_windows: Vec::new(),
+            palette: cfg.palette,
+            catalog: cfg.catalog,
+            timeline,
+            pose,
+            phase: if cfg.preview_progress.is_some() {
+                SpaceSwitchPhase::Warmup(1)
+            } else {
+                SpaceSwitchPhase::Warmup(2)
+            },
+            last_frame_at: Instant::now(),
+            reduce_motion: cfg.reduce_motion,
+            keep_open: cfg.keep_open,
+            preview_progress: cfg.preview_progress,
+            focus_handle,
+        };
+        if cfg.reduce_motion && cfg.preview_progress.is_none() {
+            if let Some(next_ws) = cfg.target_ws {
+                bridge::activate_workspace(next_ws);
+            }
+            view.phase = SpaceSwitchPhase::Done;
+        }
+        view
+    }
+
+    fn capture_incoming_windows(&mut self, target_ws: usize) {
+        let list = bridge::list_windows(target_ws as i32);
+        let mut layers = Vec::with_capacity(list.len());
+        // `list_windows` returns front-to-back order; reverse so back-to-front paints naturally.
+        for win in list.into_iter().rev() {
+            if win.is_minimized {
+                continue;
+            }
+            let image = bridge::capture_window_preview(win.token, 960, 640)
+                .and_then(|c| bgra_to_render_image(c.width, c.height, c.bgra));
+            layers.push(IncomingWindowLayer {
+                frame: win.frame,
+                image,
+                title: win.title,
+                is_active: win.is_active,
+            });
+        }
+        self.incoming_windows = layers;
+    }
+
+    fn render_space_indicator_pill(&self) -> impl IntoElement {
+        let p = &self.palette;
+        let display_ws = self.target_ws.unwrap_or(self.from_ws);
+        let total = self.grid.total().min(12);
+        let label = self.catalog.workspace_label(display_ws + 1);
+
+        let pill_bg = if p.is_dark {
+            rgb_alpha(0x161B24, 0.86)
+        } else {
+            rgb_alpha(0xF0F4F8, 0.90)
+        };
+        let pill_border = if p.is_dark {
+            rgb_alpha(0xFFFFFF, 0.16)
+        } else {
+            rgb_alpha(0x162436, 0.22)
+        };
+        let pill_fg = if p.is_dark { 0xF4F7FB } else { 0x16202C };
+        let dot_idle = if p.is_dark {
+            rgb_alpha(0xFFFFFF, 0.30)
+        } else {
+            rgb_alpha(0x162436, 0.28)
+        };
+
+        let mut dots = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0));
+        for i in 0..total {
+            let active = i == display_ws;
+            dots = dots.child(
+                div()
+                    .w(px(if active { 20.0 } else { 7.0 }))
+                    .h(px(7.0))
+                    .rounded(px(3.5))
+                    .bg(if active {
+                        rgba(rgb_alpha(HAIKU_GOLD_HEX, 1.0))
+                    } else {
+                        rgba(dot_idle)
+                    }),
+            );
+        }
+
+        // Smooth fade in / out near endpoints unless frozen for audit
+        let alpha = if self.preview_progress.is_some() {
+            1.0
+        } else if self.pose.is_bouncing {
+            let u = self.pose.progress;
+            (1.0 - ((u - 0.5).abs() * 1.6)).clamp(0.35, 1.0)
+        } else {
+            let u = self.pose.progress;
+            if u < 0.15 {
+                (u / 0.15).clamp(0.4, 1.0)
+            } else if u > 0.85 {
+                ((1.0 - u) / 0.15).clamp(0.2, 1.0)
+            } else {
+                1.0
+            }
+        };
+
+        // Sit cleanly above a bottom Deskbar when present
+        let bottom_offset = match self.metrics.deskbar {
+            Some(db) if db.y > self.metrics.screen.h * 0.5 => db.h + 22.0,
+            _ => 28.0,
+        };
+
+        div()
+            .absolute()
+            .left(px(0.0))
+            .bottom(px(bottom_offset))
+            .w(px(self.metrics.screen.w))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(alpha)
+            .child(
+                div()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(rgba(pill_bg))
+                    .border_1()
+                    .border_color(rgba(pill_border))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(rgb(pill_fg))
+                            .whitespace_nowrap()
+                            .child(SharedString::from(label)),
+                    )
+                    .child(dots),
+            )
+    }
+}
+
+impl Render for SpaceSwitchView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.phase {
+            SpaceSwitchPhase::Warmup(rem) => {
+                if rem > 1 {
+                    self.phase = SpaceSwitchPhase::Warmup(rem - 1);
+                    window.request_animation_frame();
+                } else if let Some(target_ws) = self.target_ws {
+                    // Overlay is now visibly covering Workspace A with exact `from_screen`
+                    // pixels -> activate target workspace behind the opaque curtain!
+                    self.phase = SpaceSwitchPhase::WaitingForTarget;
+                    bridge::activate_workspace(target_ws);
+                    let preview_u = self.preview_progress;
+                    cx.spawn_in(window, async move |this, cx| {
+                        // Allow newly activated windows ~45ms to paint their WindowBuffers.
+                        cx.background_executor()
+                            .timer(Duration::from_millis(45))
+                            .await;
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            // If the target workspace uses a different screen resolution,
+                            // resize our fullscreen overlay seamlessly to cover it completely.
+                            let prev_screen = view.metrics.screen;
+                            let updated = bridge::query_desktop_metrics();
+                            if (updated.screen.w - prev_screen.w).abs() >= 1.0
+                                || (updated.screen.h - prev_screen.h).abs() >= 1.0
+                            {
+                                view.metrics = updated;
+                                view.platform.set_window_frame(
+                                    window.window_handle(),
+                                    0.0,
+                                    0.0,
+                                    updated.screen.w.round() as u32,
+                                    updated.screen.h.round() as u32,
+                                );
+                                let (dx, dy) = slide_vector_for_transition(
+                                    view.grid,
+                                    view.from_ws,
+                                    target_ws,
+                                );
+                                view.timeline = WorkspaceSlideTimeline::new_slide(
+                                    dx,
+                                    dy,
+                                    updated.screen.w,
+                                    updated.screen.h,
+                                    view.reduce_motion,
+                                    0,
+                                );
+                                if let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+                                    .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+                                {
+                                    view.wallpaper = Some(wp);
+                                }
+                                if let Some((db_img, db_rect)) =
+                                    bridge::capture_special_window(true, 1280, 120).and_then(
+                                        |(c, r)| {
+                                            bgra_to_render_image(c.width, c.height, c.bgra)
+                                                .map(|i| (i, r))
+                                        },
+                                    )
+                                {
+                                    view.deskbar = Some((db_img, db_rect));
+                                }
+                                if let Some((_, ref mut db_rect)) = view.deskbar {
+                                    if let Some(live_db) = updated.deskbar {
+                                        *db_rect = live_db;
+                                    }
+                                    // Deskbar may still report its previous workspace geometry
+                                    // immediately after a per-workspace mode change: re-anchor it
+                                    // to the matching edge of the target resolution.
+                                    if (db_rect.y + db_rect.h - prev_screen.h).abs() <= 12.0 {
+                                        db_rect.y = (updated.screen.h - db_rect.h).max(0.0);
+                                    }
+                                    if (db_rect.w - prev_screen.w).abs() <= 12.0 {
+                                        db_rect.w = updated.screen.w;
+                                    }
+                                    if (db_rect.x + db_rect.w - prev_screen.w).abs() <= 12.0
+                                        && db_rect.x > 12.0
+                                    {
+                                        db_rect.x = (updated.screen.w - db_rect.w).max(0.0);
+                                    }
+                                    view.metrics.deskbar = Some(*db_rect);
+                                }
+                            }
+                            view.capture_incoming_windows(target_ws);
+                            view.phase = SpaceSwitchPhase::Animating;
+                            view.last_frame_at = Instant::now();
+                            if let Some(u) = preview_u {
+                                view.pose = view.timeline.sample_at(u);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    // Elastic edge bounce: no workspace activation needed.
+                    self.phase = SpaceSwitchPhase::Animating;
+                    self.last_frame_at = Instant::now();
+                    if let Some(u) = self.preview_progress {
+                        self.pose = self.timeline.sample_at(u);
+                    } else {
+                        window.request_animation_frame();
+                    }
+                }
+            }
+            SpaceSwitchPhase::WaitingForTarget => {}
+            SpaceSwitchPhase::Animating => {
+                if let Some(u) = self.preview_progress {
+                    self.pose = self.timeline.sample_at(u);
+                } else {
+                    let now = Instant::now();
+                    let dt = now.duration_since(self.last_frame_at).as_secs_f32();
+                    self.last_frame_at = now;
+                    self.pose = self.timeline.advance(dt);
+                    if self.timeline.is_animating() {
+                        window.request_animation_frame();
+                    } else {
+                        self.phase = SpaceSwitchPhase::Done;
+                        if !self.keep_open {
+                            cx.quit();
+                        }
+                    }
+                }
+            }
+            SpaceSwitchPhase::Done => {
+                if !self.keep_open {
+                    cx.quit();
+                }
+            }
+        }
+
+        let sw = self.metrics.screen.w;
+        let sh = self.metrics.screen.h;
+
+        let mut root = div()
+            .id("mc-space-switch-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(SPACE_BACKDROP_HEX))
+            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    cx.quit();
+                }
+            }));
+
+        // Outgoing Space (pixel-identical capture of previous workspace)
+        let mut outgoing_space = div()
+            .absolute()
+            .left(px(self.pose.outgoing_dx))
+            .top(px(self.pose.outgoing_dy))
+            .w(px(sw))
+            .h(px(sh))
+            .overflow_hidden()
+            .bg(rgb(self.metrics.desktop_bg_rgb));
+        if let Some(from_img) = self.from_screen.clone() {
+            outgoing_space = outgoing_space.child(
+                img(ImageSource::Render(from_img))
+                    .w(px(sw))
+                    .h(px(sh)),
+            );
+        }
+        root = root.child(outgoing_space);
+
+        // Incoming Space (wallpaper + live exact-frame windows + Deskbar across 28px dark gutter)
+        if !self.pose.is_bouncing && self.target_ws.is_some() {
+            let mut incoming_space = div()
+                .absolute()
+                .left(px(self.pose.incoming_dx))
+                .top(px(self.pose.incoming_dy))
+                .w(px(sw))
+                .h(px(sh))
+                .overflow_hidden()
+                .bg(rgb(self.metrics.desktop_bg_rgb));
+
+            if let Some(wp) = self.wallpaper.clone() {
+                incoming_space = incoming_space.child(
+                    img(ImageSource::Render(wp))
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(px(sw))
+                        .h(px(sh)),
+                );
+            }
+
+            for wlayer in &self.incoming_windows {
+                if let Some(wimg) = wlayer.image.clone() {
+                    incoming_space = incoming_space.child(
+                        img(ImageSource::Render(wimg))
+                            .absolute()
+                            .left(px(wlayer.frame.x))
+                            .top(px(wlayer.frame.y))
+                            .w(px(wlayer.frame.w))
+                            .h(px(wlayer.frame.h)),
+                    );
+                } else {
+                    incoming_space = incoming_space.child(
+                        div()
+                            .absolute()
+                            .left(px(wlayer.frame.x))
+                            .top(px(wlayer.frame.y))
+                            .w(px(wlayer.frame.w))
+                            .h(px(wlayer.frame.h))
+                            .bg(rgb(self.palette.card_fallback_bg))
+                            .border_1()
+                            .border_color(rgb(if wlayer.is_active {
+                                HAIKU_GOLD_HEX
+                            } else {
+                                self.palette.card_fallback_border
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(self.palette.pill_text))
+                            .child(SharedString::from(wlayer.title.clone())),
+                    );
+                }
+            }
+
+            if let Some((db_img, db_rect)) = &self.deskbar {
+                incoming_space = incoming_space.child(
+                    img(ImageSource::Render(db_img.clone()))
+                        .absolute()
+                        .left(px(db_rect.x))
+                        .top(px(db_rect.y))
+                        .w(px(db_rect.w))
+                        .h(px(db_rect.h)),
+                );
+            }
+
+            root = root.child(incoming_space);
+        }
+
+        // Sleek floating Space Indicator Pill
+        if matches!(
+            self.phase,
+            SpaceSwitchPhase::Animating | SpaceSwitchPhase::Done
+        ) || self.preview_progress.is_some()
+        {
+            root = root.child(self.render_space_indicator_pill());
+        }
+
+        root
+    }
+}
+
+fn run_switch_workspace_cli(
+    dir_arg: &str,
+    force_dark: Option<bool>,
+    locale_override: Option<String>,
+    reduce_motion: bool,
+    keep_open: bool,
+    force_overlay: bool,
+    preview_progress: Option<f32>,
+) -> i32 {
+    let Some(dir) = SwitchDirection::parse(dir_arg) else {
+        eprintln!("Unknown direction '{dir_arg}'. Valid: left, right, up, down");
+        return 2;
+    };
+
+    // Create the single process-lifetime BApplication BEFORE any app_server /
+    // BScreen / BBitmap / BMessenger calls (Haiku forbids recreating BApplication).
+    let platform =
+        gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-MissionControl")
+            .expect("failed to initialize RenkuPlatform");
+    let platform_for_run = platform.clone();
+    let app = Application::with_platform(platform);
+    app.run(move |cx: &mut App| {
+        // 1. If Mission Control Exposé overlay is currently open, glide inside it!
+        if preview_progress.is_none()
+            && !force_overlay
+            && bridge::send_workspace_switch_to_running(dir.dx(), dir.dy())
+        {
+            cx.quit();
+            return;
+        }
+
+        let (grid, current_ws) = bridge::workspace_layout();
+        let target_ws = step_workspace(grid, current_ws, dir);
+
+        // 2. If native app_server Compositor Space Slide is available, delegate
+        //    directly (< 3 ms VSync-locked slide, zero double-animation!).
+        if !force_overlay
+            && !keep_open
+            && preview_progress.is_none()
+            && bridge::has_native_workspace_transition()
+        {
+            if let Some(next_ws) = target_ws {
+                bridge::activate_workspace(next_ws);
+            } else {
+                bridge::bounce_workspace_edge(dir.dx(), dir.dy());
+            }
+            cx.quit();
+            return;
+        }
+
+        // 3. Instant snap when --reduce-motion is set without visual preview.
+        if reduce_motion && preview_progress.is_none() && !keep_open {
+            if let Some(next_ws) = target_ws {
+                bridge::activate_workspace(next_ws);
+            }
+            cx.quit();
+            return;
+        }
+
+        // 4. Capture outgoing screen + wallpaper + Deskbar BEFORE opening overlay.
+        let metrics = bridge::query_desktop_metrics();
+        let from_screen = bridge::capture_screen_scaled(1280, 800)
+            .and_then(|c| bgra_to_render_image(c.width, c.height, c.bgra));
+        let wallpaper = bridge::capture_special_window(false, 1280, 800)
+            .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
+        let deskbar = bridge::capture_special_window(true, 1280, 120)
+            .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+
+        let theme = HaikuTheme::from_system();
+        let palette = Palette::from_theme(&theme, metrics.desktop_bg_rgb, force_dark);
+        let catalog = match &locale_override {
+            Some(loc) => Catalog::for_locale(loc),
+            None => Catalog::from_system_locale(),
+        };
+
+        let screen = metrics.screen;
+        platform_for_run.set_next_window_flags(WindowFlags(
+            WindowFlags::BORDERLESS.0 | WindowFlags::FLOATING.0 | WindowFlags::ALL_WORKSPACES.0,
+        ));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(screen.w), px(screen.h)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            ..Default::default()
+        };
+
+        let platform_for_view = platform_for_run.clone();
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                SpaceSwitchView::new(
+                    SpaceSwitchConfig {
+                        platform: platform_for_view,
+                        grid,
+                        from_ws: current_ws,
+                        target_ws,
+                        dir,
+                        metrics,
+                        from_screen,
+                        wallpaper,
+                        deskbar,
+                        palette,
+                        catalog,
+                        reduce_motion,
+                        keep_open,
+                        preview_progress,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .detach();
+    });
+    0
 }
 
 fn run_snap_cli(zone_arg: &str) -> i32 {
@@ -1597,6 +2504,13 @@ fn main() {
 
     let keep_open = args.iter().any(|a| a == "--keep-open");
     let reduce_motion = args.iter().any(|a| a == "--reduce-motion");
+    let force_overlay = args.iter().any(|a| a == "--force-overlay");
+    let preview_progress = args
+        .iter()
+        .position(|a| a == "--preview-progress")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<f32>().ok())
+        .map(|v| v.clamp(0.0, 1.0));
     let locale_override = args
         .iter()
         .position(|a| a == "--locale")
@@ -1611,6 +2525,19 @@ fn main() {
             "light" => Some(false),
             _ => None,
         });
+
+    if let Some(pos) = args.iter().position(|a| a == "--switch-workspace") {
+        let dir_arg = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        std::process::exit(run_switch_workspace_cli(
+            dir_arg,
+            force_dark,
+            locale_override,
+            reduce_motion,
+            keep_open,
+            force_overlay,
+            preview_progress,
+        ));
+    }
 
     let initial_workspace = args
         .iter()
@@ -1632,6 +2559,7 @@ fn main() {
 
     let platform = gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-MissionControl")
         .expect("failed to initialize RenkuPlatform");
+    let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let theme = HaikuTheme::from_system();
@@ -1654,6 +2582,7 @@ fn main() {
             ..Default::default()
         };
 
+        let platform_for_view = platform_for_run.clone();
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 MissionControlView::new(
@@ -1661,6 +2590,7 @@ fn main() {
                     theme,
                     catalog,
                     MissionControlConfig {
+                        platform: platform_for_view,
                         force_dark,
                         reduce_motion,
                         keep_open,

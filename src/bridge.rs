@@ -143,6 +143,32 @@ mod ffi {
             required_mods: u32,
             forbidden_mods: u32,
         ) -> i32;
+        pub fn renku_mc_install_ipc_filter() -> i32;
+        pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
+        pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
+        pub fn renku_mc_has_native_workspace_transition() -> i32;
+        pub fn renku_mc_bounce_workspace_edge(dx: i32, dy: i32) -> i32;
+        pub fn renku_mc_capture_screen_scaled(
+            max_w: i32,
+            max_h: i32,
+            out_bgra: *mut u8,
+            out_cap: i32,
+            out_w: *mut i32,
+            out_h: *mut i32,
+        ) -> i32;
+        pub fn renku_mc_capture_special_window(
+            kind: i32,
+            max_w: i32,
+            max_h: i32,
+            out_bgra: *mut u8,
+            out_cap: i32,
+            out_w: *mut i32,
+            out_h: *mut i32,
+            out_x: *mut f32,
+            out_y: *mut f32,
+            out_fw: *mut f32,
+            out_fh: *mut f32,
+        ) -> i32;
     }
 
     pub fn cstr_buf_to_string(buf: &[c_char]) -> String {
@@ -443,4 +469,155 @@ pub fn install_global_shortcut(
         );
         false
     }
+}
+
+pub fn install_ipc_filter() {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: installs once on live `be_app`.
+        unsafe {
+            ffi::renku_mc_install_ipc_filter();
+        }
+    }
+}
+
+pub fn poll_workspace_switch_ipc() -> Option<(i32, i32)> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut dx: i32 = 0;
+        let mut dy: i32 = 0;
+        // SAFETY: valid out pointers.
+        if unsafe { ffi::renku_mc_poll_workspace_switch(&mut dx, &mut dy) } != 0 {
+            return Some((dx, dy));
+        }
+    }
+    None
+}
+
+pub fn send_workspace_switch_to_running(dx: i32, dy: i32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: plain integer arguments.
+        return unsafe { ffi::renku_mc_send_workspace_switch_to_running(dx, dy) } != 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (dx, dy);
+        false
+    }
+}
+
+pub fn has_native_workspace_transition() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: runtime dlsym probe only.
+        return unsafe { ffi::renku_mc_has_native_workspace_transition() } != 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn bounce_workspace_edge(dx: i32, dy: i32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: plain integer arguments.
+        return unsafe { ffi::renku_mc_bounce_workspace_edge(dx, dy) } == 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (dx, dy);
+        false
+    }
+}
+
+pub fn capture_screen_scaled(max_w: u32, max_h: u32) -> Option<PreviewImage> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mw = max_w.clamp(64, 1920);
+        let mh = max_h.clamp(64, 1200);
+        let cap = (mw as usize) * (mh as usize) * 4;
+        let mut bgra = vec![0u8; cap];
+        let mut out_w: i32 = 0;
+        let mut out_h: i32 = 0;
+        // SAFETY: `bgra` has exact byte capacity `cap`.
+        let rc = unsafe {
+            ffi::renku_mc_capture_screen_scaled(
+                mw as i32,
+                mh as i32,
+                bgra.as_mut_ptr(),
+                cap as i32,
+                &mut out_w,
+                &mut out_h,
+            )
+        };
+        if rc == 0 && out_w > 0 && out_h > 0 {
+            let len = (out_w as usize) * (out_h as usize) * 4;
+            bgra.truncate(len);
+            return Some(PreviewImage {
+                width: out_w as u32,
+                height: out_h as u32,
+                bgra,
+            });
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (max_w, max_h);
+    }
+    None
+}
+
+pub fn capture_special_window(
+    is_deskbar: bool,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(PreviewImage, Rect)> {
+    #[cfg(target_os = "haiku")]
+    {
+        let mw = max_w.clamp(32, 1280);
+        let mh = max_h.clamp(32, 960);
+        let cap = (mw as usize) * (mh as usize) * 4;
+        let mut bgra = vec![0u8; cap];
+        let mut out_w: i32 = 0;
+        let mut out_h: i32 = 0;
+        let mut fx: f32 = 0.0;
+        let mut fy: f32 = 0.0;
+        let mut fw: f32 = 0.0;
+        let mut fh: f32 = 0.0;
+        // SAFETY: `bgra` has exact capacity `cap` and out pointers are valid.
+        let rc = unsafe {
+            ffi::renku_mc_capture_special_window(
+                i32::from(is_deskbar),
+                mw as i32,
+                mh as i32,
+                bgra.as_mut_ptr(),
+                cap as i32,
+                &mut out_w,
+                &mut out_h,
+                &mut fx,
+                &mut fy,
+                &mut fw,
+                &mut fh,
+            )
+        };
+        if rc == 0 && out_w > 0 && out_h > 0 {
+            let len = (out_w as usize) * (out_h as usize) * 4;
+            bgra.truncate(len);
+            return Some((
+                PreviewImage {
+                    width: out_w as u32,
+                    height: out_h as u32,
+                    bgra,
+                },
+                Rect::new(fx, fy, fw, fh),
+            ));
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (is_deskbar, max_w, max_h);
+    }
+    None
 }

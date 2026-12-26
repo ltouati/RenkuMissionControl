@@ -109,6 +109,118 @@ pub enum StripDropTarget {
     CreateWorkspace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl SwitchDirection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "prev" | "previous" => Some(Self::Left),
+            "right" | "next" => Some(Self::Right),
+            "up" => Some(Self::Up),
+            "down" => Some(Self::Down),
+            _ => None,
+        }
+    }
+
+    pub fn dx(self) -> i32 {
+        match self {
+            Self::Left => -1,
+            Self::Right => 1,
+            Self::Up | Self::Down => 0,
+        }
+    }
+
+    pub fn dy(self) -> i32 {
+        match self {
+            Self::Up => -1,
+            Self::Down => 1,
+            Self::Left | Self::Right => 0,
+        }
+    }
+
+    pub fn from_delta(dx: i32, dy: i32) -> Option<Self> {
+        if dx < 0 {
+            Some(Self::Left)
+        } else if dx > 0 {
+            Some(Self::Right)
+        } else if dy < 0 {
+            Some(Self::Up)
+        } else if dy > 0 {
+            Some(Self::Down)
+        } else {
+            None
+        }
+    }
+}
+
+/// Computes the target workspace index when stepping from `current` in `dir`.
+///
+/// Horizontal `Left`/`Right` traverses workspaces linearly (`0..total`) so
+/// `Ctrl+Left`/`Ctrl+Right` and horizontal trackpad swipes can reach every
+/// Space even on RenkuOS's default `2×2` grid, returning `None` at the edges
+/// to trigger a macOS-style elastic rubber-band bounce. Vertical `Up`/`Down`
+/// moves across rows by `±grid.columns`.
+pub fn step_workspace(
+    grid: WorkspaceGrid,
+    current: usize,
+    dir: SwitchDirection,
+) -> Option<usize> {
+    let total = grid.total();
+    if total == 0 || current >= total {
+        return None;
+    }
+    match dir {
+        SwitchDirection::Left => current.checked_sub(1),
+        SwitchDirection::Right => {
+            if current + 1 < total {
+                Some(current + 1)
+            } else {
+                None
+            }
+        }
+        SwitchDirection::Up => current.checked_sub(grid.columns),
+        SwitchDirection::Down => {
+            let next = current + grid.columns;
+            if next < total { Some(next) } else { None }
+        }
+    }
+}
+
+/// Returns the unit slide direction `(dx, dy)` for animating a transition from
+/// workspace `from` to workspace `to` on `grid`.
+///
+/// `+1.0` means the incoming workspace glides in from the right/bottom while
+/// the outgoing workspace exits to the left/top (natural macOS Spaces motion).
+pub fn slide_vector_for_transition(grid: WorkspaceGrid, from: usize, to: usize) -> (f32, f32) {
+    if from == to || grid.columns == 0 {
+        return (1.0, 0.0);
+    }
+    let from_col = from % grid.columns;
+    let from_row = from / grid.columns;
+    let to_col = to % grid.columns;
+    let to_row = to / grid.columns;
+
+    // Strictly vertical movement inside the same column slides vertically;
+    // any horizontal or linear cross-row movement slides horizontally.
+    if from_col == to_col && from_row != to_row {
+        if to_row > from_row {
+            (0.0, 1.0)
+        } else {
+            (0.0, -1.0)
+        }
+    } else if to > from {
+        (1.0, 0.0)
+    } else {
+        (-1.0, 0.0)
+    }
+}
+
 pub fn compute_workspace_strip(
     screen_w: f32,
     screen_h: f32,
@@ -434,5 +546,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn steps_workspaces_linearly_horizontally_and_vertically_with_edge_clamping() {
+        assert_eq!(SwitchDirection::parse("left"), Some(SwitchDirection::Left));
+        assert_eq!(SwitchDirection::parse("RIGHT"), Some(SwitchDirection::Right));
+        assert_eq!(SwitchDirection::parse("up"), Some(SwitchDirection::Up));
+        assert_eq!(SwitchDirection::parse("down"), Some(SwitchDirection::Down));
+        assert_eq!(SwitchDirection::parse("diagonal"), None);
+
+        // Single-row 4x1 grid
+        let g41 = WorkspaceGrid::new(4, 1);
+        assert_eq!(step_workspace(g41, 0, SwitchDirection::Left), None);
+        assert_eq!(step_workspace(g41, 0, SwitchDirection::Right), Some(1));
+        assert_eq!(step_workspace(g41, 3, SwitchDirection::Right), None);
+        assert_eq!(step_workspace(g41, 3, SwitchDirection::Left), Some(2));
+        assert_eq!(step_workspace(g41, 1, SwitchDirection::Up), None);
+        assert_eq!(step_workspace(g41, 1, SwitchDirection::Down), None);
+
+        // Multi-row 2x2 grid (Haiku/RenkuOS default): Ctrl+Left/Right walks all 4 spaces!
+        let g22 = WorkspaceGrid::new(2, 2);
+        assert_eq!(step_workspace(g22, 1, SwitchDirection::Right), Some(2));
+        assert_eq!(step_workspace(g22, 2, SwitchDirection::Left), Some(1));
+        assert_eq!(step_workspace(g22, 0, SwitchDirection::Left), None);
+        assert_eq!(step_workspace(g22, 3, SwitchDirection::Right), None);
+        assert_eq!(step_workspace(g22, 0, SwitchDirection::Down), Some(2));
+        assert_eq!(step_workspace(g22, 2, SwitchDirection::Up), Some(0));
+
+        // Slide vectors
+        assert_eq!(slide_vector_for_transition(g41, 0, 1), (1.0, 0.0));
+        assert_eq!(slide_vector_for_transition(g41, 2, 1), (-1.0, 0.0));
+        assert_eq!(slide_vector_for_transition(g22, 1, 2), (1.0, 0.0));
+        assert_eq!(slide_vector_for_transition(g22, 0, 2), (0.0, 1.0));
     }
 }
