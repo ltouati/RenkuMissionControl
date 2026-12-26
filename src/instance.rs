@@ -26,6 +26,23 @@ pub fn pid_file_path() -> PathBuf {
     }
 }
 
+pub fn is_other_instance_running(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(raw) = read_pid_file(path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<i32>() else {
+        return false;
+    };
+    let my_pid = std::process::id() as i32;
+    pid > 10 && pid != my_pid && process_alive(pid)
+}
+
 pub fn dismiss_if_running(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -171,9 +188,25 @@ mod tests {
             let link = dir.join("symlink.pid");
             fs::write(&victim, "untouched\n").unwrap();
             std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(!is_other_instance_running(&link));
             assert!(!dismiss_if_running(&link));
             assert!(write_pid_file(&link, "12345\n").is_err());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+
+            // Missing file, own PID, and system PID <= 10 are not "other" instances.
+            assert!(!is_other_instance_running(&dir.join("missing.pid")));
+            fs::write(&path, format!("{}\n", std::process::id())).unwrap();
+            assert!(!is_other_instance_running(&path));
+            fs::write(&path, "1\n").unwrap();
+            assert!(!is_other_instance_running(&path));
+
+            // Another live PID (> 10, != self) is detected without signaling it.
+            // SAFETY: getppid() is a pure read-only POSIX query.
+            let ppid = unsafe { libc::getppid() };
+            if ppid > 10 && ppid != std::process::id() as i32 {
+                fs::write(&path, format!("{ppid}\n")).unwrap();
+                assert!(is_other_instance_running(&path));
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

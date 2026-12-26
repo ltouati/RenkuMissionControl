@@ -29,7 +29,9 @@ use renku_mission_control::expose_layout::{
 };
 use renku_mission_control::i18n::Catalog;
 use renku_mission_control::icons::{McIcon, mc_icon_image};
-use renku_mission_control::instance::{ToggleAction, pid_file_path, toggle_acquire};
+use renku_mission_control::instance::{
+    ToggleAction, is_other_instance_running, pid_file_path, toggle_acquire,
+};
 use renku_mission_control::shortcuts;
 use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
 use renku_mission_control::workspaces::{
@@ -312,6 +314,26 @@ struct MissionControlConfig {
     initial_workspace: Option<usize>,
 }
 
+fn reanchor_deskbar_for_screen(
+    db_rect: &mut Rect,
+    prev_screen: Rect,
+    new_screen: Rect,
+    live_db: Option<Rect>,
+) {
+    if let Some(live) = live_db {
+        *db_rect = live;
+    }
+    if (db_rect.y + db_rect.h - prev_screen.h).abs() <= 12.0 {
+        db_rect.y = (new_screen.h - db_rect.h).max(0.0);
+    }
+    if (db_rect.w - prev_screen.w).abs() <= 12.0 {
+        db_rect.w = new_screen.w;
+    }
+    if (db_rect.x + db_rect.w - prev_screen.w).abs() <= 12.0 && db_rect.x > 12.0 {
+        db_rect.x = (new_screen.w - db_rect.w).max(0.0);
+    }
+}
+
 impl MissionControlView {
     fn new(
         snapshot: InitialSnapshot,
@@ -394,14 +416,20 @@ impl MissionControlView {
             view.selected_idx = active_pos.or(Some(0));
         }
 
-        // Install native IPC filter so Ctrl+Left/Right shortcuts and 4-finger
-        // trackpad swipes smoothly slide workspaces inside the live Exposé view.
+        // Install native IPC filter so Ctrl+Left/Right, 4-finger trackpad swipes,
+        // and F3 / Ctrl+Up toggle-close animate cleanly with zero flash.
         bridge::install_ipc_filter();
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(32))
+                    .timer(Duration::from_millis(16))
                     .await;
+                if bridge::poll_dismiss_ipc() {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.begin_exit(None, window, cx);
+                    });
+                    break;
+                }
                 let Some((dx, dy)) = bridge::poll_workspace_switch_ipc() else {
                     continue;
                 };
@@ -511,12 +539,71 @@ impl MissionControlView {
         }
     }
 
+    fn apply_screen_resize_if_needed(
+        &mut self,
+        prev_screen: Rect,
+        updated: DesktopMetrics,
+        window: &mut Window,
+    ) -> bool {
+        if (updated.screen.w - prev_screen.w).abs() < 1.0
+            && (updated.screen.h - prev_screen.h).abs() < 1.0
+        {
+            self.metrics.desktop_bg_rgb = updated.desktop_bg_rgb;
+            return false;
+        }
+        self.metrics = updated;
+        self.platform.set_window_frame(
+            window.window_handle(),
+            0.0,
+            0.0,
+            updated.screen.w.round() as u32,
+            updated.screen.h.round() as u32,
+        );
+        if let Some((_, ref mut db_rect)) = self.deskbar {
+            reanchor_deskbar_for_screen(db_rect, prev_screen, updated.screen, updated.deskbar);
+            self.metrics.deskbar = Some(*db_rect);
+        }
+        true
+    }
+
+    fn sync_viewport_size(&mut self, window: &Window) {
+        let vp = window.viewport_size();
+        let vpw = f32::from(vp.width).round();
+        let vph = f32::from(vp.height).round();
+        if vpw < 320.0 || vph < 200.0 {
+            return;
+        }
+        let prev = self.metrics.screen;
+        if (vpw - prev.w).abs() < 1.0 && (vph - prev.h).abs() < 1.0 {
+            return;
+        }
+        let new_screen = Rect::new(0.0, 0.0, vpw, vph);
+        let sx = vpw / prev.w.max(1.0);
+        let sy = vph / prev.h.max(1.0);
+        self.metrics.screen = new_screen;
+        if let Some((_, ref mut db_rect)) = self.deskbar {
+            reanchor_deskbar_for_screen(db_rect, prev, new_screen, None);
+            self.metrics.deskbar = Some(*db_rect);
+        }
+        if let Some(ref mut slide) = self.slide {
+            for slot in &mut slide.outgoing_slots {
+                slot.slot_rect = Rect::new(
+                    slot.slot_rect.x * sx,
+                    slot.slot_rect.y * sy,
+                    slot.slot_rect.w * sx,
+                    slot.slot_rect.h * sy,
+                );
+            }
+        }
+        self.recompute_layouts();
+    }
+
     fn switch_workspace(&mut self, ws: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ws >= self.grid.total() || ws == self.active_workspace {
             return;
         }
         let from_ws = self.active_workspace;
-        let outgoing_slots = self.slots.clone();
+        let mut outgoing_slots = self.slots.clone();
         let outgoing_wallpaper = self.wallpapers_by_ws.get(&from_ws).cloned();
         let outgoing_bg_rgb = self
             .bg_rgb_by_ws
@@ -527,37 +614,51 @@ impl MissionControlView {
 
         bridge::activate_workspace(ws);
 
+        // Immediately match the target workspace resolution (0 ms delay!) so our
+        // fullscreen overlay never sits shrunk in the top-left corner or exceeds
+        // the new screen bounds (which would demote the 3D underlay!).
+        let updated_now = bridge::query_desktop_metrics();
+        if self.apply_screen_resize_if_needed(prev_screen, updated_now, window) {
+            let sx = updated_now.screen.w / prev_screen.w.max(1.0);
+            let sy = updated_now.screen.h / prev_screen.h.max(1.0);
+            for slot in &mut outgoing_slots {
+                slot.slot_rect = Rect::new(
+                    slot.slot_rect.x * sx,
+                    slot.slot_rect.y * sy,
+                    slot.slot_rect.w * sx,
+                    slot.slot_rect.h * sy,
+                );
+            }
+            self.recompute_layouts();
+        }
+
         let has_cached_wp = self.wallpapers_by_ws.contains_key(&ws);
         let needs_window_capture = self.windows_by_ws.get(ws).is_some_and(|list| {
             list.iter()
                 .any(|w| self.visuals.get(&w.token).is_none_or(|v| v.preview.is_none()))
         });
-        let updated_now = bridge::query_desktop_metrics();
-        let res_changed = (updated_now.screen.w - prev_screen.w).abs() >= 1.0
-            || (updated_now.screen.h - prev_screen.h).abs() >= 1.0;
 
-        if has_cached_wp && !needs_window_capture && !res_changed {
+        if has_cached_wp && !needs_window_capture {
             self.finish_workspace_switch(
                 from_ws,
                 ws,
                 outgoing_slots,
                 outgoing_wallpaper,
                 outgoing_bg_rgb,
-                prev_screen,
                 window,
                 cx,
             );
             return;
         }
 
-        // Unvisited workspace or per-workspace resolution change: keep the
-        // outgoing space calmly visible for 40 ms while app_server repaints
-        // the incoming Desktop wallpaper & windows, then glide seamlessly with
-        // zero flash or missing previews.
+        // Unvisited workspace: keep the already-resized fullscreen outgoing
+        // space cleanly visible for 35 ms while app_server repaints the
+        // incoming Desktop wallpaper & windows, then glide seamlessly.
+        cx.notify();
         self.pending_switch_ws = Some(ws);
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(40))
+                .timer(Duration::from_millis(35))
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.pending_switch_ws != Some(ws) {
@@ -570,7 +671,6 @@ impl MissionControlView {
                     outgoing_slots,
                     outgoing_wallpaper,
                     outgoing_bg_rgb,
-                    prev_screen,
                     window,
                     cx,
                 );
@@ -587,48 +687,20 @@ impl MissionControlView {
         outgoing_slots: Vec<ExposeSlot>,
         outgoing_wallpaper: Option<Arc<RenderImage>>,
         outgoing_bg_rgb: u32,
-        prev_screen: Rect,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.active_workspace = ws;
-        // Adapt cleanly if the target workspace uses a different screen resolution.
+        let prev_screen = self.metrics.screen;
         let updated_metrics = bridge::query_desktop_metrics();
         self.bg_rgb_by_ws.insert(ws, updated_metrics.desktop_bg_rgb);
-        if (updated_metrics.screen.w - prev_screen.w).abs() >= 1.0
-            || (updated_metrics.screen.h - prev_screen.h).abs() >= 1.0
-        {
-            self.metrics = updated_metrics;
-            self.platform.set_window_frame(
-                window.window_handle(),
-                0.0,
-                0.0,
-                updated_metrics.screen.w.round() as u32,
-                updated_metrics.screen.h.round() as u32,
-            );
-            if let Some((_, ref mut db_rect)) = self.deskbar {
-                if let Some(live_db) = updated_metrics.deskbar {
-                    *db_rect = live_db;
-                }
-                if (db_rect.y + db_rect.h - prev_screen.h).abs() <= 12.0 {
-                    db_rect.y = (updated_metrics.screen.h - db_rect.h).max(0.0);
-                }
-                if (db_rect.w - prev_screen.w).abs() <= 12.0 {
-                    db_rect.w = updated_metrics.screen.w;
-                }
-                if (db_rect.x + db_rect.w - prev_screen.w).abs() <= 12.0 && db_rect.x > 12.0 {
-                    db_rect.x = (updated_metrics.screen.w - db_rect.w).max(0.0);
-                }
-                self.metrics.deskbar = Some(*db_rect);
-            }
-        } else {
-            self.metrics.desktop_bg_rgb = updated_metrics.desktop_bg_rgb;
-        }
+        self.apply_screen_resize_if_needed(prev_screen, updated_metrics, window);
 
-        // Capture live incoming Desktop wallpaper so the space slide glides
-        // between real workspace backgrounds seamlessly.
-        if let Some(wp) = bridge::capture_special_window(false, 1280, 800)
-            .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+        // Capture live incoming Desktop wallpaper if not already cached so the
+        // space slide glides cleanly between real workspace backgrounds.
+        if !self.wallpapers_by_ws.contains_key(&ws)
+            && let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+                .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
         {
             self.wallpapers_by_ws.insert(ws, wp);
         }
@@ -1876,6 +1948,10 @@ impl MissionControlView {
 
 impl Render for MissionControlView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep layout synchronized immediately if ScreenChanged resized the
+        // native window before our switch timer fired (prevents cropped frames).
+        self.sync_viewport_size(window);
+
         // Advance keyframe enter/exit morph timeline on every animation frame.
         if self.timeline.is_animating() {
             let now = Instant::now();
@@ -1969,17 +2045,15 @@ impl Render for MissionControlView {
                 .top(px(dy))
                 .w(px(sw))
                 .h(px(sh))
-                .overflow_hidden()
-                .bg(rgb(bg_rgb));
+                .overflow_hidden();
             if let Some(wp_img) = wp {
                 pane = pane.child(
                     img(ImageSource::Render(wp_img))
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(0.0))
-                        .w(px(sw))
-                        .h(px(sh)),
+                        .w_full()
+                        .h_full(),
                 );
+            } else {
+                pane = pane.bg(rgb(bg_rgb));
             }
             pane
         };
@@ -2334,6 +2408,35 @@ impl SpaceSwitchView {
 
 impl Render for SpaceSwitchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let vpw = f32::from(vp.width).round();
+        let vph = f32::from(vp.height).round();
+        if vpw >= 320.0
+            && vph >= 200.0
+            && ((vpw - self.metrics.screen.w).abs() >= 1.0
+                || (vph - self.metrics.screen.h).abs() >= 1.0)
+        {
+            let prev = self.metrics.screen;
+            let new_screen = Rect::new(0.0, 0.0, vpw, vph);
+            self.metrics.screen = new_screen;
+            if let Some((_, ref mut db_rect)) = self.deskbar {
+                reanchor_deskbar_for_screen(db_rect, prev, new_screen, None);
+                self.metrics.deskbar = Some(*db_rect);
+            }
+            if self.phase != SpaceSwitchPhase::Animating
+                && let Some(target_ws) = self.target_ws
+            {
+                let (dx, dy) = slide_vector_for_transition(self.grid, self.from_ws, target_ws);
+                self.timeline = WorkspaceSlideTimeline::new_slide(
+                    dx,
+                    dy,
+                    vpw,
+                    vph,
+                    self.reduce_motion,
+                    0,
+                );
+            }
+        }
         match self.phase {
             SpaceSwitchPhase::Warmup(rem) => {
                 if rem > 1 {
@@ -2341,22 +2444,52 @@ impl Render for SpaceSwitchView {
                     window.request_animation_frame();
                 } else if let Some(target_ws) = self.target_ws {
                     // Overlay is now visibly covering Workspace A with exact `from_screen`
-                    // pixels -> activate target workspace behind the opaque curtain!
+                    // pixels -> activate target workspace and immediately match any
+                    // per-workspace resolution change on the next microtask (0 ms,
+                    // safely outside Render::render()!).
                     self.phase = SpaceSwitchPhase::WaitingForTarget;
-                    bridge::activate_workspace(target_ws);
                     let preview_u = self.preview_progress;
                     cx.spawn_in(window, async move |this, cx| {
-                        // Allow newly activated windows ~45ms to paint their WindowBuffers.
+                        let mut prev_screen = Rect::new(0.0, 0.0, 1280.0, 800.0);
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            prev_screen = view.metrics.screen;
+                            bridge::activate_workspace(target_ws);
+                            let updated_now = bridge::query_desktop_metrics();
+                            if (updated_now.screen.w - prev_screen.w).abs() >= 1.0
+                                || (updated_now.screen.h - prev_screen.h).abs() >= 1.0
+                            {
+                                view.metrics = updated_now;
+                                view.platform.set_window_frame(
+                                    window.window_handle(),
+                                    0.0,
+                                    0.0,
+                                    updated_now.screen.w.round() as u32,
+                                    updated_now.screen.h.round() as u32,
+                                );
+                                let (dx, dy) = slide_vector_for_transition(
+                                    view.grid,
+                                    view.from_ws,
+                                    target_ws,
+                                );
+                                view.timeline = WorkspaceSlideTimeline::new_slide(
+                                    dx,
+                                    dy,
+                                    updated_now.screen.w,
+                                    updated_now.screen.h,
+                                    view.reduce_motion,
+                                    0,
+                                );
+                                cx.notify();
+                            }
+                        });
+                        // Allow newly activated windows ~40ms to paint their WindowBuffers.
                         cx.background_executor()
-                            .timer(Duration::from_millis(45))
+                            .timer(Duration::from_millis(40))
                             .await;
                         let _ = this.update_in(cx, |view, window, cx| {
-                            // If the target workspace uses a different screen resolution,
-                            // resize our fullscreen overlay seamlessly to cover it completely.
-                            let prev_screen = view.metrics.screen;
                             let updated = bridge::query_desktop_metrics();
-                            if (updated.screen.w - prev_screen.w).abs() >= 1.0
-                                || (updated.screen.h - prev_screen.h).abs() >= 1.0
+                            if (updated.screen.w - view.metrics.screen.w).abs() >= 1.0
+                                || (updated.screen.h - view.metrics.screen.h).abs() >= 1.0
                             {
                                 view.metrics = updated;
                                 view.platform.set_window_frame(
@@ -2379,41 +2512,30 @@ impl Render for SpaceSwitchView {
                                     view.reduce_motion,
                                     0,
                                 );
-                                if let Some(wp) = bridge::capture_special_window(false, 1280, 800)
-                                    .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
-                                {
-                                    view.wallpaper = Some(wp);
-                                }
-                                if let Some((db_img, db_rect)) =
-                                    bridge::capture_special_window(true, 1280, 120).and_then(
-                                        |(c, r)| {
-                                            bgra_to_render_image(c.width, c.height, c.bgra)
-                                                .map(|i| (i, r))
-                                        },
-                                    )
-                                {
-                                    view.deskbar = Some((db_img, db_rect));
-                                }
-                                if let Some((_, ref mut db_rect)) = view.deskbar {
-                                    if let Some(live_db) = updated.deskbar {
-                                        *db_rect = live_db;
-                                    }
-                                    // Deskbar may still report its previous workspace geometry
-                                    // immediately after a per-workspace mode change: re-anchor it
-                                    // to the matching edge of the target resolution.
-                                    if (db_rect.y + db_rect.h - prev_screen.h).abs() <= 12.0 {
-                                        db_rect.y = (updated.screen.h - db_rect.h).max(0.0);
-                                    }
-                                    if (db_rect.w - prev_screen.w).abs() <= 12.0 {
-                                        db_rect.w = updated.screen.w;
-                                    }
-                                    if (db_rect.x + db_rect.w - prev_screen.w).abs() <= 12.0
-                                        && db_rect.x > 12.0
-                                    {
-                                        db_rect.x = (updated.screen.w - db_rect.w).max(0.0);
-                                    }
-                                    view.metrics.deskbar = Some(*db_rect);
-                                }
+                            }
+                            if let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+                                .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+                            {
+                                view.wallpaper = Some(wp);
+                            }
+                            if let Some((db_img, db_rect)) =
+                                bridge::capture_special_window(true, 1280, 120).and_then(
+                                    |(c, r)| {
+                                        bgra_to_render_image(c.width, c.height, c.bgra)
+                                            .map(|i| (i, r))
+                                    },
+                                )
+                            {
+                                view.deskbar = Some((db_img, db_rect));
+                            }
+                            if let Some((_, ref mut db_rect)) = view.deskbar {
+                                reanchor_deskbar_for_screen(
+                                    db_rect,
+                                    prev_screen,
+                                    updated.screen,
+                                    updated.deskbar,
+                                );
+                                view.metrics.deskbar = Some(*db_rect);
                             }
                             view.capture_incoming_windows(target_ws);
                             view.phase = SpaceSwitchPhase::Animating;
@@ -2657,7 +2779,10 @@ fn run_switch_workspace_cli(
 
         let screen = metrics.screen;
         platform_for_run.set_next_window_flags(WindowFlags(
-            WindowFlags::BORDERLESS.0 | WindowFlags::FLOATING.0 | WindowFlags::ALL_WORKSPACES.0,
+            WindowFlags::BORDERLESS.0
+                | WindowFlags::FLOATING.0
+                | WindowFlags::ALL_WORKSPACES.0
+                | WindowFlags::MATCH_SCREEN.0,
         ));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -2791,7 +2916,16 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|s| WorkspaceGrid::parse(s));
 
-    let (action, _guard) = toggle_acquire(pid_file_path());
+    let pid_path = pid_file_path();
+    // Prefer smooth animated IPC dismiss ('MCtg') over SIGTERM when another
+    // Mission Control instance is open so F3 / Ctrl+Up glides cleanly back to
+    // the desktop with zero black flash! Only check IPC if PID is live so fresh
+    // launches never construct a temporary ScopedBApp before RenkuPlatform.
+    if is_other_instance_running(&pid_path) && bridge::send_dismiss_to_running() {
+        return;
+    }
+
+    let (action, _guard) = toggle_acquire(pid_path);
     if action == ToggleAction::ClosedExisting {
         return;
     }
@@ -2815,7 +2949,10 @@ fn main() {
         // overlay so switching workspaces inside Exposé never hides or flashes
         // the window.
         platform_for_run.set_next_window_flags(WindowFlags(
-            WindowFlags::BORDERLESS.0 | WindowFlags::FLOATING.0 | WindowFlags::ALL_WORKSPACES.0,
+            WindowFlags::BORDERLESS.0
+                | WindowFlags::FLOATING.0
+                | WindowFlags::ALL_WORKSPACES.0
+                | WindowFlags::MATCH_SCREEN.0,
         ));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(

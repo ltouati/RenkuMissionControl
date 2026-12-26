@@ -145,6 +145,8 @@ mod ffi {
         ) -> i32;
         pub fn renku_mc_install_ipc_filter() -> i32;
         pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
+        pub fn renku_mc_poll_dismiss() -> i32;
+        pub fn renku_mc_send_dismiss_to_running() -> i32;
         pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
         pub fn renku_mc_has_native_workspace_transition() -> i32;
         pub fn renku_mc_bounce_workspace_edge(dx: i32, dy: i32) -> i32;
@@ -492,6 +494,30 @@ pub fn poll_workspace_switch_ipc() -> Option<(i32, i32)> {
         }
     }
     None
+}
+
+pub fn poll_dismiss_ipc() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: atomic flag exchange.
+        return unsafe { ffi::renku_mc_poll_dismiss() } != 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn send_dismiss_to_running() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: sends BMessage('MCtg') via BMessenger to another running team.
+        return unsafe { ffi::renku_mc_send_dismiss_to_running() } != 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
 }
 
 pub fn send_workspace_switch_to_running(dx: i32, dy: i32) -> bool {

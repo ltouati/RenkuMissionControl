@@ -19,6 +19,7 @@
 #include <Window.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -147,8 +148,10 @@ typedef status_t (*SnapWindowFn)(int32, BRect);
 typedef status_t (*BounceWorkspaceEdgeFn)(int32, int32);
 
 static const uint32 kMsgSwitchWorkspace = 'MCsw';
+static const uint32 kMsgToggleDismiss = 'MCtg';
 static std::mutex gIpcMutex;
 static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
+static std::atomic<bool> gPendingDismiss{false};
 static bool gIpcFilterInstalled = false;
 
 class MissionControlIpcFilter : public BMessageFilter {
@@ -171,6 +174,10 @@ public:
 				if (gPendingSwitches.size() < 8)
 					gPendingSwitches.emplace_back(dx, dy);
 			}
+			return B_SKIP_MESSAGE;
+		}
+		if (message != nullptr && message->what == kMsgToggleDismiss) {
+			gPendingDismiss.store(true, std::memory_order_release);
 			return B_SKIP_MESSAGE;
 		}
 		return B_DISPATCH_MESSAGE;
@@ -655,6 +662,41 @@ renku_mc_poll_workspace_switch(int32_t* out_dx, int32_t* out_dy)
 	*out_dx = item.first;
 	*out_dy = item.second;
 	return 1;
+}
+
+int32_t
+renku_mc_poll_dismiss(void)
+{
+	return gPendingDismiss.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
+}
+
+int32_t
+renku_mc_send_dismiss_to_running(void)
+{
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+	if (be_roster == nullptr)
+		return 0;
+
+	thread_info ti;
+	team_id selfTeam = -1;
+	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
+		selfTeam = ti.team;
+
+	BList teams;
+	be_roster->GetAppList("application/x-vnd.RenkuOS-MissionControl", &teams);
+	for (int32 i = 0; i < teams.CountItems(); i++) {
+		team_id targetTeam = static_cast<team_id>(
+			reinterpret_cast<intptr_t>(teams.ItemAt(i)));
+		if (targetTeam <= 0 || targetTeam == selfTeam)
+			continue;
+		BMessenger target(nullptr, targetTeam);
+		if (!target.IsValid())
+			continue;
+		BMessage msg(kMsgToggleDismiss);
+		if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
+			return 1;
+	}
+	return 0;
 }
 
 int32_t
