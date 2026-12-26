@@ -401,21 +401,11 @@ renku_mc_list_windows(int32_t workspace, McWindowInfo* out, int32_t max_count)
 	return written;
 }
 
-int32_t
-renku_mc_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
-	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
+static int32_t
+capture_window_preview_into(BBitmap& bitmap, int32_t token, int32_t max_w,
+	int32_t max_h, uint8_t* out_bgra, int32_t out_cap, int32_t* out_w,
+	int32_t* out_h)
 {
-	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
-		|| max_w < 16 || max_h < 16 || out_cap <= 0) {
-		return -1;
-	}
-	if (max_w > 1280)
-		max_w = 1280;
-	if (max_h > 960)
-		max_h = 960;
-
-	BBitmap bitmap(BRect(0, 0, static_cast<float>(max_w - 1),
-		static_cast<float>(max_h - 1)), B_RGBA32);
 	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr)
 		return -2;
 
@@ -454,6 +444,85 @@ renku_mc_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
 	*out_w = uw;
 	*out_h = uh;
 	return 0;
+}
+
+struct McPreviewSession {
+	BBitmap* bitmap;
+	int32_t max_w;
+	int32_t max_h;
+};
+
+void*
+renku_mc_preview_session_create(int32_t max_w, int32_t max_h)
+{
+	if (max_w < 16 || max_h < 16)
+		return nullptr;
+	if (max_w > 1280)
+		max_w = 1280;
+	if (max_h > 960)
+		max_h = 960;
+
+	BBitmap* bmp = new (std::nothrow) BBitmap(
+		BRect(0, 0, static_cast<float>(max_w - 1),
+			static_cast<float>(max_h - 1)),
+		B_RGBA32);
+	if (bmp == nullptr || bmp->InitCheck() != B_OK || bmp->Bits() == nullptr) {
+		delete bmp;
+		return nullptr;
+	}
+	McPreviewSession* session = new (std::nothrow) McPreviewSession();
+	if (session == nullptr) {
+		delete bmp;
+		return nullptr;
+	}
+	session->bitmap = bmp;
+	session->max_w = max_w;
+	session->max_h = max_h;
+	return session;
+}
+
+int32_t
+renku_mc_preview_session_capture(void* raw_session, int32_t token,
+	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
+{
+	McPreviewSession* session = static_cast<McPreviewSession*>(raw_session);
+	if (session == nullptr || session->bitmap == nullptr
+		|| out_bgra == nullptr || out_w == nullptr || out_h == nullptr
+		|| out_cap <= 0) {
+		return -1;
+	}
+	return capture_window_preview_into(*session->bitmap, token,
+		session->max_w, session->max_h, out_bgra, out_cap, out_w, out_h);
+}
+
+void
+renku_mc_preview_session_destroy(void* raw_session)
+{
+	McPreviewSession* session = static_cast<McPreviewSession*>(raw_session);
+	if (session == nullptr)
+		return;
+	if (be_app != nullptr)
+		delete session->bitmap;
+	delete session;
+}
+
+int32_t
+renku_mc_capture_window_preview(int32_t token, int32_t max_w, int32_t max_h,
+	uint8_t* out_bgra, int32_t out_cap, int32_t* out_w, int32_t* out_h)
+{
+	if (out_bgra == nullptr || out_w == nullptr || out_h == nullptr
+		|| max_w < 16 || max_h < 16 || out_cap <= 0) {
+		return -1;
+	}
+	if (max_w > 1280)
+		max_w = 1280;
+	if (max_h > 960)
+		max_h = 960;
+
+	BBitmap bitmap(BRect(0, 0, static_cast<float>(max_w - 1),
+		static_cast<float>(max_h - 1)), B_RGBA32);
+	return capture_window_preview_into(bitmap, token, max_w, max_h,
+		out_bgra, out_cap, out_w, out_h);
 }
 
 int32_t

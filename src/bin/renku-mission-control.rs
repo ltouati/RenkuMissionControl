@@ -32,6 +32,7 @@ use renku_mission_control::icons::{McIcon, mc_icon_image};
 use renku_mission_control::instance::{
     ToggleAction, is_other_instance_running, pid_file_path, toggle_acquire,
 };
+use renku_mission_control::live_refresh::{LiveRefreshSchedule, sampled_bgra_hash};
 use renku_mission_control::shortcuts;
 use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
 use renku_mission_control::workspaces::{
@@ -41,12 +42,14 @@ use renku_mission_control::workspaces::{
 use smallvec::smallvec;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
 const DRAG_THRESHOLD_PX: f32 = 8.0;
 const PREVIEW_MAX_W: u32 = 640;
 const PREVIEW_MAX_H: u32 = 420;
+const LIVE_REFRESH_MAX_BATCH: usize = 4;
 const SPACE_BACKDROP_HEX: u32 = 0x0B0E14;
 const SWIPE_SCROLL_THRESHOLD: f32 = 1.6;
 const SWIPE_COOLDOWN_MS: u64 = 320;
@@ -57,6 +60,7 @@ struct WindowVisual {
     preview: Option<Arc<RenderImage>>,
     preview_w: f32,
     preview_h: f32,
+    preview_hash: u64,
     icon: Option<Arc<RenderImage>>,
 }
 
@@ -218,15 +222,16 @@ fn capture_initial_snapshot(
             // Eagerly capture live previews only for the active workspace so
             // launch stays instant and Frame-1 atlas uploads remain minimal;
             // other workspaces capture lazily on switch_workspace().
-            let (preview, pw, ph) = if ws == active_workspace
+            let (preview, pw, ph, preview_hash) = if ws == active_workspace
                 && let Some(cap) =
                     bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
             {
                 let w = cap.width as f32;
                 let h = cap.height as f32;
-                (bgra_to_render_image(cap.width, cap.height, cap.bgra), w, h)
+                let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                (bgra_to_render_image(cap.width, cap.height, cap.bgra), w, h, hash)
             } else {
-                (None, win.frame.w.max(240.0), win.frame.h.max(160.0))
+                (None, win.frame.w.max(240.0), win.frame.h.max(160.0), 0)
             };
 
             visuals.insert(
@@ -236,6 +241,7 @@ fn capture_initial_snapshot(
                     preview,
                     preview_w: pw,
                     preview_h: ph,
+                    preview_hash,
                     icon,
                 },
             );
@@ -298,10 +304,12 @@ struct MissionControlView {
     reduce_motion: bool,
     keep_open: bool,
     dismiss_dispatched: bool,
+    live_refresh_stop: Arc<AtomicBool>,
 }
 
 impl Drop for MissionControlView {
     fn drop(&mut self) {
+        self.live_refresh_stop.store(true, Ordering::Release);
         bridge::keep_window_previews(false);
     }
 }
@@ -404,6 +412,7 @@ impl MissionControlView {
             reduce_motion: config.reduce_motion,
             keep_open: config.keep_open,
             dismiss_dispatched: false,
+            live_refresh_stop: Arc::new(AtomicBool::new(false)),
         };
         view.recompute_layouts();
         if !view.slots.is_empty() {
@@ -443,6 +452,134 @@ impl MissionControlView {
                     break;
                 }
             }
+        })
+        .detach();
+
+        // Live background preview refresh worker: continuously updates open
+        // windows (e.g. Chrome, MediaPlayer, WebPositive, Terminal) while
+        // Mission Control is active without blocking the GPUI UI thread or
+        // leaking polychrome atlas tiles.
+        let stop_flag = view.live_refresh_stop.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut schedule = LiveRefreshSchedule::new();
+            let mut session = Some(bridge::PreviewCaptureSession::new(
+                PREVIEW_MAX_W,
+                PREVIEW_MAX_H,
+            ));
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let tick_start = Instant::now();
+                let mut paused = true;
+                let mut total_windows = 0usize;
+                let mut batch: Vec<(i32, u64)> = Vec::new();
+
+                let poll_res = this.update_in(cx, |view, _window, _cx| {
+                    paused = LiveRefreshSchedule::is_paused(
+                        view.timeline.is_animating(),
+                        view.slide.is_some() || view.pending_switch_ws.is_some(),
+                        view.drag.is_some(),
+                        view.dismiss_dispatched,
+                    );
+                    if paused {
+                        return;
+                    }
+                    let live_tokens: Vec<i32> = view
+                        .windows_by_ws
+                        .get(view.active_workspace)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|w| !w.is_minimized)
+                                .map(|w| w.token)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    total_windows = live_tokens.len();
+                    for tok in schedule.next_batch(&live_tokens, LIVE_REFRESH_MAX_BATCH) {
+                        let prev_hash = view
+                            .visuals
+                            .get(&tok)
+                            .map(|v| v.preview_hash)
+                            .unwrap_or(0);
+                        batch.push((tok, prev_hash));
+                    }
+                });
+                if poll_res.is_err() || stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+
+                if !paused && !batch.is_empty() {
+                    let mut owned_session = session.take().unwrap_or_else(|| {
+                        bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H)
+                    });
+                    let bg_stop = stop_flag.clone();
+                    let (returned_session, updates) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut changed = Vec::new();
+                            for (tok, prev_hash) in batch {
+                                if bg_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Some(cap) = owned_session.capture(tok) {
+                                    let hash =
+                                        sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                                    if hash != prev_hash {
+                                        changed.push((tok, cap, hash));
+                                    }
+                                }
+                            }
+                            (owned_session, changed)
+                        })
+                        .await;
+                    session = Some(returned_session);
+
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !updates.is_empty() {
+                        let apply_res = this.update_in(cx, |view, window, cx| {
+                            if view.dismiss_dispatched || view.drag.is_some() {
+                                return;
+                            }
+                            let mut any_applied = false;
+                            for (tok, cap, hash) in updates {
+                                let Some(entry) = view.visuals.get_mut(&tok) else {
+                                    continue;
+                                };
+                                if entry.preview_hash == hash {
+                                    continue;
+                                }
+                                let Some(img) =
+                                    bgra_to_render_image(cap.width, cap.height, cap.bgra)
+                                else {
+                                    continue;
+                                };
+                                entry.preview_w = cap.width as f32;
+                                entry.preview_h = cap.height as f32;
+                                entry.preview_hash = hash;
+                                if let Some(old_img) = entry.preview.replace(img) {
+                                    let _ = window.drop_image(old_img);
+                                }
+                                any_applied = true;
+                            }
+                            if any_applied {
+                                cx.notify();
+                            }
+                        });
+                        if apply_res.is_err() {
+                            break;
+                        }
+                    }
+                }
+
+                let target_ms = LiveRefreshSchedule::tick_interval_ms(total_windows);
+                let target = Duration::from_millis(target_ms);
+                let wait = target.saturating_sub(tick_start.elapsed()).max(Duration::from_millis(16));
+                cx.background_executor().timer(wait).await;
+            }
+            drop(session);
         })
         .detach();
 
@@ -532,6 +669,7 @@ impl MissionControlView {
         }
         if let TimelinePhase::Dismissed { focus_token } = self.pose.phase {
             self.dismiss_dispatched = true;
+            self.live_refresh_stop.store(true, Ordering::Release);
             if let Some(tok) = focus_token {
                 bridge::focus_window(tok, self.active_workspace);
             }
@@ -717,9 +855,15 @@ impl MissionControlView {
                         bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
                     && let Some(entry) = self.visuals.get_mut(&win.token)
                 {
-                    entry.preview_w = cap.width as f32;
-                    entry.preview_h = cap.height as f32;
-                    entry.preview = bgra_to_render_image(cap.width, cap.height, cap.bgra);
+                    let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                    if let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra) {
+                        entry.preview_w = cap.width as f32;
+                        entry.preview_h = cap.height as f32;
+                        entry.preview_hash = hash;
+                        if let Some(old_img) = entry.preview.replace(img) {
+                            let _ = window.drop_image(old_img);
+                        }
+                    }
                 }
             }
         }
@@ -2795,7 +2939,7 @@ fn run_switch_workspace_cli(
         };
 
         let platform_for_view = platform_for_run.clone();
-        cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 SpaceSwitchView::new(
                     SpaceSwitchConfig {
@@ -2818,6 +2962,11 @@ fn run_switch_workspace_cli(
                     cx,
                 )
             })
+        });
+        cx.spawn(async move |_| {
+            if let Err(err) = open_task.await {
+                eprintln!("[RenkuMissionControl] SpaceSwitchView open_window failed: {err:#}");
+            }
         })
         .detach();
     });
@@ -2965,7 +3114,7 @@ fn main() {
         };
 
         let platform_for_view = platform_for_run.clone();
-        cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 MissionControlView::new(
                     snapshot,
@@ -2982,6 +3131,11 @@ fn main() {
                     cx,
                 )
             })
+        });
+        cx.spawn(async move |_| {
+            if let Err(err) = open_task.await {
+                eprintln!("[RenkuMissionControl] MissionControlView open_window failed: {err:#}");
+            }
         })
         .detach();
     });

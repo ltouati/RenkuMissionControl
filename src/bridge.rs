@@ -119,6 +119,19 @@ mod ffi {
             out_w: *mut i32,
             out_h: *mut i32,
         ) -> i32;
+        pub fn renku_mc_preview_session_create(
+            max_w: i32,
+            max_h: i32,
+        ) -> *mut std::ffi::c_void;
+        pub fn renku_mc_preview_session_capture(
+            session: *mut std::ffi::c_void,
+            token: i32,
+            out_bgra: *mut u8,
+            out_cap: i32,
+            out_w: *mut i32,
+            out_h: *mut i32,
+        ) -> i32;
+        pub fn renku_mc_preview_session_destroy(session: *mut std::ffi::c_void);
         pub fn renku_mc_load_team_icon_bgra(
             team: i32,
             dim: i32,
@@ -345,6 +358,93 @@ pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<Prev
         let _ = (token, max_w, max_h);
     }
     None
+}
+
+/// Reusable offscreen `BBitmap` session for live background window-preview
+/// refreshes (avoids per-frame `AS_CREATE_BITMAP` + shared-area churn).
+pub struct PreviewCaptureSession {
+    #[cfg(target_os = "haiku")]
+    raw: *mut std::ffi::c_void,
+    max_w: u32,
+    max_h: u32,
+}
+
+// SAFETY: `PreviewCaptureSession` owns its underlying `McPreviewSession`
+// exclusively (`&mut self` required to capture) and is never shared across
+// threads concurrently.
+unsafe impl Send for PreviewCaptureSession {}
+
+impl PreviewCaptureSession {
+    #[must_use]
+    pub fn new(max_w: u32, max_h: u32) -> Self {
+        let mw = max_w.clamp(32, 1280);
+        let mh = max_h.clamp(32, 960);
+        #[cfg(target_os = "haiku")]
+        let raw = {
+            // SAFETY: validated dimensions; returns null on failure.
+            unsafe { ffi::renku_mc_preview_session_create(mw as i32, mh as i32) }
+        };
+        Self {
+            #[cfg(target_os = "haiku")]
+            raw,
+            max_w: mw,
+            max_h: mh,
+        }
+    }
+
+    pub fn capture(&mut self, token: i32) -> Option<PreviewImage> {
+        #[cfg(target_os = "haiku")]
+        {
+            if self.raw.is_null() {
+                return capture_window_preview(token, self.max_w, self.max_h);
+            }
+            let cap = (self.max_w as usize) * (self.max_h as usize) * 4;
+            let mut bgra = vec![0u8; cap];
+            let mut w: i32 = 0;
+            let mut h: i32 = 0;
+            // SAFETY: exclusive `&mut self` access to `self.raw` and exact `cap`.
+            let rc = unsafe {
+                ffi::renku_mc_preview_session_capture(
+                    self.raw,
+                    token,
+                    bgra.as_mut_ptr(),
+                    cap as i32,
+                    &mut w,
+                    &mut h,
+                )
+            };
+            if rc == 0 && w > 0 && h > 0 {
+                let len = (w as usize) * (h as usize) * 4;
+                if len <= bgra.len() {
+                    bgra.truncate(len);
+                    return Some(PreviewImage {
+                        width: w as u32,
+                        height: h as u32,
+                        bgra,
+                    });
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = (token, self.max_w, self.max_h);
+            None
+        }
+    }
+}
+
+impl Drop for PreviewCaptureSession {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        if !self.raw.is_null() {
+            // SAFETY: destroys exclusively owned `McPreviewSession` once.
+            unsafe {
+                ffi::renku_mc_preview_session_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
 pub fn load_team_icon_bgra(team: i32, dim: u32) -> Option<Vec<u8>> {
