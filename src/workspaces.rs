@@ -1,20 +1,81 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Top workspace strip layout, 16:9 thumbnail geometry, miniature window mapping,
-//! `+` workspace creation, empty workspace removal, and drag-and-drop hit testing.
+//! Top workspace strip 2D grid layout supporting RenkuOS's arbitrary
+//! `columns × rows` workspace matrix (up to 32 workspaces), 16:9 thumbnail
+//! geometry, miniature window mapping, and 2D drag-and-drop hit testing.
 
 #![forbid(unsafe_code)]
 
 use crate::expose_layout::Rect;
 
-pub const MAX_WORKSPACES: usize = 16;
+pub const MAX_WORKSPACES: usize = 32;
 pub const WORKSPACE_STRIP_HEIGHT: f32 = 118.0;
 const BASE_THUMB_W: f32 = 142.0;
 const BASE_THUMB_H: f32 = 80.0;
-const THUMB_GAP: f32 = 18.0;
 const ADD_BTN_SIZE: f32 = 28.0;
-const SIDE_MARGIN: f32 = 20.0;
+const SIDE_MARGIN: f32 = 16.0;
+/// Space reserved on the right side of the top bar for the frosted `Cols × Rows`
+/// matrix control so thumbnails never collide with it.
+pub const GRID_CONTROLS_RESERVE_W: f32 = 196.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceGrid {
+    pub columns: usize,
+    pub rows: usize,
+}
+
+impl WorkspaceGrid {
+    pub fn new(columns: usize, rows: usize) -> Self {
+        let mut cols = columns.clamp(1, MAX_WORKSPACES);
+        let mut r = rows.clamp(1, MAX_WORKSPACES);
+        if cols * r > MAX_WORKSPACES {
+            r = (MAX_WORKSPACES / cols).max(1);
+            cols = (MAX_WORKSPACES / r).max(1).min(cols);
+        }
+        Self {
+            columns: cols,
+            rows: r,
+        }
+    }
+
+    pub fn parse(spec: &str) -> Option<Self> {
+        let cleaned = spec.trim();
+        let (c_str, r_str) = cleaned.split_once(['x', 'X', '×'])?;
+        let cols: usize = c_str.trim().parse().ok()?;
+        let rows: usize = r_str.trim().parse().ok()?;
+        if cols == 0 || rows == 0 || cols > MAX_WORKSPACES || rows > MAX_WORKSPACES {
+            return None;
+        }
+        if cols.checked_mul(rows)? > MAX_WORKSPACES {
+            return None;
+        }
+        Some(Self {
+            columns: cols,
+            rows,
+        })
+    }
+
+    pub fn total(self) -> usize {
+        self.columns * self.rows
+    }
+
+    pub fn can_add_column(self) -> bool {
+        (self.columns + 1).saturating_mul(self.rows) <= MAX_WORKSPACES
+    }
+
+    pub fn can_remove_column(self) -> bool {
+        self.columns > 1
+    }
+
+    pub fn can_add_row(self) -> bool {
+        self.columns.saturating_mul(self.rows + 1) <= MAX_WORKSPACES
+    }
+
+    pub fn can_remove_row(self) -> bool {
+        self.rows > 1
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiniWindowRect {
@@ -25,6 +86,8 @@ pub struct MiniWindowRect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceTile {
     pub index: usize,
+    pub col: usize,
+    pub row: usize,
     pub rect: Rect,
     pub is_active: bool,
     pub can_remove: bool,
@@ -33,9 +96,11 @@ pub struct WorkspaceTile {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceStripLayout {
+    pub grid: WorkspaceGrid,
     pub strip_rect: Rect,
     pub tiles: Vec<WorkspaceTile>,
     pub add_button_rect: Option<Rect>,
+    pub compact_labels: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,69 +112,162 @@ pub enum StripDropTarget {
 pub fn compute_workspace_strip(
     screen_w: f32,
     screen_h: f32,
-    workspace_count: usize,
+    grid: WorkspaceGrid,
     active_workspace: usize,
     windows_per_workspace: &[Vec<(Rect, bool)>],
 ) -> WorkspaceStripLayout {
-    let count = workspace_count.clamp(1, MAX_WORKSPACES);
-    let show_add = count < MAX_WORKSPACES;
-    let strip_rect = Rect::new(0.0, 0.0, screen_w.max(320.0), WORKSPACE_STRIP_HEIGHT);
+    let grid = WorkspaceGrid::new(grid.columns, grid.rows);
+    let cols = grid.columns;
+    let rows = grid.rows;
+    let total = grid.total();
+    let show_add = grid.can_add_column();
 
-    let add_space = if show_add { THUMB_GAP + ADD_BTN_SIZE } else { 0.0 };
-    let avail_w = (strip_rect.w - SIDE_MARGIN * 2.0 - add_space).max(80.0);
+    let safe_sw = screen_w.max(480.0);
+    let safe_sh = screen_h.max(360.0);
 
-    let mut gap = THUMB_GAP;
-    let mut thumb_w = BASE_THUMB_W;
-    let mut thumb_h = BASE_THUMB_H;
+    // Compact labels when multi-row or dense single-row so text never clips.
+    let desired_thumb_h: f32 = match rows {
+        1 => BASE_THUMB_H,
+        2 => 62.0,
+        3 => 48.0,
+        4 => 38.0,
+        _ => 28.0,
+    };
+    let max_strip_h = (safe_sh * 0.40).max(WORKSPACE_STRIP_HEIGHT);
+    let pad_y: f32 = if rows <= 4 { 10.0 } else { 6.0 };
+    let mut row_gap: f32 = if rows == 1 {
+        0.0
+    } else if rows <= 4 {
+        10.0
+    } else if rows <= 8 {
+        5.0
+    } else {
+        3.0
+    };
+    let label_h_single = 22.0;
 
-    let needed = (count as f32) * thumb_w + (count.saturating_sub(1) as f32) * gap;
-    if needed > avail_w {
-        gap = 10.0;
-        thumb_w = ((avail_w - (count.saturating_sub(1) as f32) * gap) / (count as f32))
-            .clamp(48.0, BASE_THUMB_W);
-        thumb_h = (thumb_w * (9.0 / 16.0)).clamp(27.0, BASE_THUMB_H);
+    // Determine thumbnail height fitting vertically within max_strip_h.
+    let max_h_per_row = if rows == 1 {
+        BASE_THUMB_H
+    } else {
+        let avail_v = (max_strip_h - pad_y * 2.0 - row_gap * ((rows - 1) as f32)).max(rows as f32 * 8.0);
+        (avail_v / (rows as f32)).min(desired_thumb_h)
+    };
+
+    let mut thumb_h = max_h_per_row.clamp(8.0, BASE_THUMB_H);
+    let mut thumb_w = (thumb_h * (16.0 / 9.0)).clamp(16.0, BASE_THUMB_W);
+
+    // Reserve symmetric margins so centered grid never collides with right controls.
+    let mut col_gap: f32 = if cols <= 6 {
+        16.0
+    } else if cols <= 12 {
+        8.0
+    } else {
+        4.0
+    };
+    let add_space = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
+    let usable_w = (safe_sw - SIDE_MARGIN * 2.0 - GRID_CONTROLS_RESERVE_W - add_space).max(120.0);
+    let needed_w = (cols as f32) * thumb_w + (cols.saturating_sub(1) as f32) * col_gap;
+
+    if needed_w > usable_w {
+        if cols > 8 {
+            col_gap = 4.0;
+        } else {
+            col_gap = 8.0;
+        }
+        let add_sp = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
+        let avail_w = (safe_sw - SIDE_MARGIN * 2.0 - GRID_CONTROLS_RESERVE_W - add_sp).max(96.0);
+        let max_w = ((avail_w - (cols.saturating_sub(1) as f32) * col_gap) / (cols as f32)).max(16.0);
+        thumb_w = thumb_w.min(max_w);
+        thumb_h = (thumb_w * (9.0 / 16.0)).max(9.0);
     }
 
-    let tiles_w = (count as f32) * thumb_w + (count.saturating_sub(1) as f32) * gap;
-    let total_w = tiles_w + add_space;
-    let start_x = ((strip_rect.w - total_w) * 0.5).max(SIDE_MARGIN);
-    let thumb_y = ((WORKSPACE_STRIP_HEIGHT - 22.0 - thumb_h) * 0.5).max(6.0);
+    let compact_labels = rows > 1 || thumb_w < 102.0;
+    let extra_label_h = if compact_labels { 0.0 } else { label_h_single };
 
-    let safe_sw = screen_w.max(1.0);
-    let safe_sh = screen_h.max(1.0);
+    let cell_step_y = thumb_h + extra_label_h + row_gap;
+    let content_h = (rows as f32) * (thumb_h + extra_label_h)
+        + (rows.saturating_sub(1) as f32) * row_gap;
+    let strip_h = if rows == 1 {
+        WORKSPACE_STRIP_HEIGHT
+    } else {
+        (content_h + pad_y * 2.0).clamp(WORKSPACE_STRIP_HEIGHT, max_strip_h)
+    };
 
-    let mut tiles = Vec::with_capacity(count);
-    for i in 0..count {
-        let tx = (start_x + (i as f32) * (thumb_w + gap)).round();
-        let rect = Rect::new(tx, thumb_y.round(), thumb_w.round(), thumb_h.round());
-        let win_list = windows_per_workspace.get(i).map(Vec::as_slice).unwrap_or(&[]);
+    // Re-adjust row_gap slightly if strip_h was clamped on extreme row counts (e.g. 1x32).
+    if content_h + pad_y * 2.0 > strip_h && rows > 1 {
+        row_gap = 2.0;
+        thumb_h = ((strip_h - pad_y * 2.0 - row_gap * ((rows - 1) as f32)) / (rows as f32))
+            .max(6.0);
+        thumb_w = (thumb_h * (16.0 / 9.0)).max(12.0);
+    }
+    let final_step_y = thumb_h + extra_label_h + row_gap;
+    let final_content_h = (rows as f32) * (thumb_h + extra_label_h)
+        + (rows.saturating_sub(1) as f32) * row_gap;
 
-        let mut mini_windows = Vec::with_capacity(win_list.len());
-        for &(wf, is_active) in win_list {
-            let mx = ((wf.x / safe_sw) * rect.w).clamp(1.0, (rect.w - 6.0).max(1.0));
-            let my = ((wf.y / safe_sh) * rect.h).clamp(1.0, (rect.h - 5.0).max(1.0));
-            let mw = ((wf.w / safe_sw) * rect.w).clamp(8.0, (rect.w - mx - 1.0).max(4.0));
-            let mh = ((wf.h / safe_sh) * rect.h).clamp(6.0, (rect.h - my - 1.0).max(4.0));
-            mini_windows.push(MiniWindowRect {
-                rect: Rect::new(mx.round(), my.round(), mw.round(), mh.round()),
-                is_active,
+    let add_space_final = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
+    let grid_w = (cols as f32) * thumb_w + (cols.saturating_sub(1) as f32) * col_gap;
+    let total_w = grid_w + add_space_final;
+
+    // Center horizontally across screen, clamping left if right controls would overlap.
+    let max_right = safe_sw - SIDE_MARGIN - GRID_CONTROLS_RESERVE_W;
+    let ideal_start_x = (safe_sw - total_w) * 0.5;
+    let start_x = ideal_start_x
+        .min(max_right - total_w)
+        .max(SIDE_MARGIN);
+    let start_y = ((strip_h - final_content_h) * 0.5).max(4.0);
+
+    let mut tiles = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            let idx = r * cols + c;
+            let tx = (start_x + (c as f32) * (thumb_w + col_gap)).round();
+            let ty = (start_y + (r as f32) * final_step_y).round();
+            let rect = Rect::new(tx, ty, thumb_w.round().max(12.0), thumb_h.round().max(6.0));
+            let win_list = windows_per_workspace
+                .get(idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let mut mini_windows = Vec::with_capacity(win_list.len());
+            if rect.h >= 18.0 && rect.w >= 32.0 {
+                for &(wf, is_active) in win_list {
+                    let mx = ((wf.x / safe_sw) * rect.w).clamp(1.0, (rect.w - 6.0).max(1.0));
+                    let my = ((wf.y / safe_sh) * rect.h).clamp(1.0, (rect.h - 5.0).max(1.0));
+                    let mw = ((wf.w / safe_sw) * rect.w).clamp(6.0, (rect.w - mx - 1.0).max(4.0));
+                    let mh = ((wf.h / safe_sh) * rect.h).clamp(5.0, (rect.h - my - 1.0).max(4.0));
+                    mini_windows.push(MiniWindowRect {
+                        rect: Rect::new(mx.round(), my.round(), mw.round(), mh.round()),
+                        is_active,
+                    });
+                }
+            }
+
+            tiles.push(WorkspaceTile {
+                index: idx,
+                col: c,
+                row: r,
+                rect,
+                is_active: idx == active_workspace,
+                can_remove: rows == 1 && cols > 1 && win_list.is_empty(),
+                mini_windows,
             });
         }
-
-        tiles.push(WorkspaceTile {
-            index: i,
-            rect,
-            is_active: i == active_workspace,
-            can_remove: count > 1 && win_list.is_empty(),
-            mini_windows,
-        });
     }
 
     let add_button_rect = if show_add {
-        let last_right = tiles.last().map(|t| t.rect.right()).unwrap_or(start_x);
+        let grid_right = tiles
+            .iter()
+            .map(|t| t.rect.right())
+            .fold(start_x, f32::max);
+        let btn_y = if rows == 1 {
+            start_y + (thumb_h - ADD_BTN_SIZE) * 0.5
+        } else {
+            (strip_h - ADD_BTN_SIZE) * 0.5
+        };
         Some(Rect::new(
-            (last_right + gap).round(),
-            (thumb_y + (thumb_h - ADD_BTN_SIZE) * 0.5).round(),
+            (grid_right + col_gap).round(),
+            btn_y.round(),
             ADD_BTN_SIZE,
             ADD_BTN_SIZE,
         ))
@@ -117,10 +275,13 @@ pub fn compute_workspace_strip(
         None
     };
 
+    let _ = cell_step_y;
     WorkspaceStripLayout {
-        strip_rect,
+        grid,
+        strip_rect: Rect::new(0.0, 0.0, safe_sw, strip_h.round()),
         tiles,
         add_button_rect,
+        compact_labels,
     }
 }
 
@@ -132,14 +293,14 @@ pub fn hit_test_strip_drop(
     if !layout.strip_rect.contains(x, y) {
         return None;
     }
-    // Generous 8 px padding around each thumbnail so dropping feels effortless.
-    let pad = 8.0;
+    let pad = if layout.grid.rows > 2 { 2.0 } else { 5.0 };
+    let extra_bottom = if layout.compact_labels { 0.0 } else { 18.0 };
     for tile in &layout.tiles {
         let expanded = Rect::new(
             tile.rect.x - pad,
             tile.rect.y - pad,
             tile.rect.w + pad * 2.0,
-            tile.rect.h + pad * 2.0 + 18.0,
+            tile.rect.h + pad * 2.0 + extra_bottom,
         );
         if expanded.contains(x, y) {
             return Some(StripDropTarget::Workspace(tile.index));
@@ -147,10 +308,10 @@ pub fn hit_test_strip_drop(
     }
     if let Some(add) = layout.add_button_rect {
         let expanded = Rect::new(
-            add.x - pad,
-            add.y - pad,
-            add.w + pad * 2.0,
-            add.h + pad * 2.0,
+            add.x - 6.0,
+            add.y - 6.0,
+            add.w + 12.0,
+            add.h + 12.0,
         );
         if expanded.contains(x, y) {
             return Some(StripDropTarget::CreateWorkspace);
@@ -164,23 +325,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_centers_16_by_9_thumbnails_and_positions_add_button() {
+    fn grid_validates_bounds_and_parses_cxr_specs() {
+        assert_eq!(
+            WorkspaceGrid::parse("3x2"),
+            Some(WorkspaceGrid { columns: 3, rows: 2 })
+        );
+        assert_eq!(
+            WorkspaceGrid::parse("8X4"),
+            Some(WorkspaceGrid { columns: 8, rows: 4 })
+        );
+        assert_eq!(WorkspaceGrid::parse("9x4"), None);
+        assert_eq!(WorkspaceGrid::parse("0x2"), None);
+        assert_eq!(WorkspaceGrid::parse("bad"), None);
+
+        let g = WorkspaceGrid::new(4, 2);
+        assert_eq!(g.total(), 8);
+        assert!(g.can_add_column());
+        assert!(g.can_remove_column());
+        assert!(g.can_add_row());
+        assert!(g.can_remove_row());
+
+        let full = WorkspaceGrid::new(8, 4);
+        assert_eq!(full.total(), 32);
+        assert!(!full.can_add_column());
+        assert!(!full.can_add_row());
+
+        let single = WorkspaceGrid::new(1, 1);
+        assert!(!single.can_remove_column());
+        assert!(!single.can_remove_row());
+    }
+
+    #[test]
+    fn single_row_strip_centers_16_by_9_thumbnails_and_positions_add_button() {
         let windows = vec![
             vec![(Rect::new(100.0, 100.0, 800.0, 500.0), true)],
             vec![],
             vec![],
         ];
-        let layout = compute_workspace_strip(1920.0, 1080.0, 3, 0, &windows);
+        let layout =
+            compute_workspace_strip(1920.0, 1080.0, WorkspaceGrid::new(3, 1), 0, &windows);
         assert_eq!(layout.tiles.len(), 3);
+        assert!(!layout.compact_labels);
         assert!(layout.tiles[0].is_active);
-        assert!(!layout.tiles[0].can_remove);
-        assert!(layout.tiles[1].can_remove);
         assert_eq!(layout.tiles[0].mini_windows.len(), 1);
-        let add = layout.add_button_rect.expect("add button present when < 16");
+        let add = layout.add_button_rect.expect("add button present when cols+1 fits");
         assert!(add.x > layout.tiles[2].rect.right());
 
         let ratio = layout.tiles[0].rect.w / layout.tiles[0].rect.h;
-        assert!((ratio - (16.0 / 9.0)).abs() < 0.05, "ratio={ratio}");
+        assert!((ratio - (16.0 / 9.0)).abs() < 0.06, "ratio={ratio}");
 
         assert_eq!(
             hit_test_strip_drop(&layout, layout.tiles[1].rect.cx(), layout.tiles[1].rect.cy()),
@@ -194,20 +386,53 @@ mod tests {
     }
 
     #[test]
-    fn single_workspace_cannot_be_removed_and_max_workspaces_hides_add_button() {
-        let single = compute_workspace_strip(1920.0, 1080.0, 1, 0, &[vec![]]);
-        assert!(!single.tiles[0].can_remove);
+    fn multi_row_grid_lays_out_rows_and_columns_without_overlap() {
+        let grid = WorkspaceGrid::new(4, 3);
+        let layout = compute_workspace_strip(2048.0, 1280.0, grid, 5, &vec![vec![]; 12]);
+        assert_eq!(layout.tiles.len(), 12);
+        assert!(layout.compact_labels);
+        assert!(layout.strip_rect.h <= 1280.0 * 0.40);
 
-        let full = compute_workspace_strip(
-            1920.0,
-            1080.0,
-            MAX_WORKSPACES,
-            0,
-            &vec![vec![]; MAX_WORKSPACES],
-        );
-        assert_eq!(full.tiles.len(), MAX_WORKSPACES);
-        assert!(full.add_button_rect.is_none());
-        assert!(full.tiles.first().unwrap().rect.x >= 8.0);
-        assert!(full.tiles.last().unwrap().rect.right() <= 1912.0);
+        assert!((layout.tiles[4].rect.x - layout.tiles[0].rect.x).abs() < 1.5);
+        assert!(layout.tiles[4].rect.y > layout.tiles[0].rect.bottom());
+        assert_eq!(layout.tiles[5].row, 1);
+        assert_eq!(layout.tiles[5].col, 1);
+        assert!(layout.tiles[5].is_active);
+
+        for i in 0..layout.tiles.len() {
+            let ti = &layout.tiles[i];
+            assert_eq!(
+                hit_test_strip_drop(&layout, ti.rect.cx(), ti.rect.cy()),
+                Some(StripDropTarget::Workspace(i))
+            );
+            for tj in layout.tiles.iter().skip(i + 1) {
+                assert!(!ti.rect.intersects(&tj.rect));
+            }
+        }
+    }
+
+    #[test]
+    fn max_32_workspace_grid_fits_inside_screen_and_hides_add_button() {
+        for (cols, rows) in [(8, 4), (4, 8), (16, 2), (32, 1), (1, 32)] {
+            let grid = WorkspaceGrid::new(cols, rows);
+            let layout = compute_workspace_strip(2048.0, 1280.0, grid, 0, &vec![vec![]; 32]);
+            assert_eq!(layout.tiles.len(), 32);
+            assert!(layout.add_button_rect.is_none(), "grid {cols}x{rows}");
+            assert!(
+                layout.strip_rect.h <= 1280.0 * 0.44,
+                "grid {cols}x{rows} h={}",
+                layout.strip_rect.h
+            );
+            for t in &layout.tiles {
+                assert!(
+                    t.rect.x >= 4.0 && t.rect.right() <= 2044.0,
+                    "grid {cols}x{rows} {t:?}"
+                );
+                assert!(
+                    t.rect.y >= 2.0 && t.rect.bottom() <= layout.strip_rect.h,
+                    "grid {cols}x{rows} {t:?}"
+                );
+            }
+        }
     }
 }

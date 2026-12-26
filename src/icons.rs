@@ -1,8 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Pure-Rust 4×4 supersampled anti-aliased icons for Mission Control (`+`, `×`,
-//! empty-state desktop grid glyph), cached in `renku_kit`.
+//! Pure-Rust 4×4 supersampled anti-aliased icons for Mission Control (`+`, `−`,
+//! `×`, empty-state desktop grid glyph), cached in `renku_kit`.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,7 @@ const ICON_CACHE_TAG: u32 = 0x524D_4301;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum McIcon {
     Plus,
+    Minus,
     Close,
     DesktopGrid,
 }
@@ -44,6 +45,11 @@ fn draw_icon(icon: McIcon, size_px: u32, fg: u32) -> AaCanvas {
             let thick = (s * 0.11).clamp(1.4, 2.6);
             c.stroke_line(cx - half, cy, cx + half, cy, thick, fg);
             c.stroke_line(cx, cy - half, cx, cy + half, thick, fg);
+        }
+        McIcon::Minus => {
+            let half = s * 0.28;
+            let thick = (s * 0.12).clamp(1.4, 2.6);
+            c.stroke_line(cx - half, cy, cx + half, cy, thick, fg);
         }
         McIcon::Close => {
             let half = s * 0.24;

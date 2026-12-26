@@ -59,6 +59,8 @@ extern client_window_info* get_window_info(int32 token);
 
 namespace BPrivate {
 extern status_t get_window_order(int32 workspace, int32** _tokens, int32* _count);
+extern void get_workspaces_layout(uint32* _columns, uint32* _rows);
+extern void set_workspaces_layout(uint32 columns, uint32 rows);
 enum {
 	WINDOW_PREVIEW_FIT			= 0x01,
 	WINDOW_PREVIEW_DECORATOR	= 0x02
@@ -223,11 +225,22 @@ renku_mc_query_desktop_metrics(McDesktopMetrics* out)
 }
 
 int32_t
-renku_mc_workspace_info(int32_t* out_count, int32_t* out_current)
+renku_mc_workspace_layout(int32_t* out_cols, int32_t* out_rows, int32_t* out_current)
 {
 	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-CLI");
-	if (out_count != nullptr)
-		*out_count = count_workspaces();
+	uint32 cols = 1;
+	uint32 rows = 1;
+	BPrivate::get_workspaces_layout(&cols, &rows);
+	if (cols < 1 || cols > 32)
+		cols = 1;
+	if (rows < 1 || rows > 32)
+		rows = 1;
+	if (cols * rows > 32)
+		rows = 32 / cols;
+	if (out_cols != nullptr)
+		*out_cols = static_cast<int32_t>(cols);
+	if (out_rows != nullptr)
+		*out_rows = static_cast<int32_t>(rows);
 	if (out_current != nullptr)
 		*out_current = current_workspace();
 	return 0;
@@ -243,11 +256,12 @@ renku_mc_activate_workspace(int32_t index)
 }
 
 int32_t
-renku_mc_set_workspace_count(int32_t count)
+renku_mc_set_workspace_layout(int32_t cols, int32_t rows)
 {
-	if (count < 1 || count > 16)
+	if (cols < 1 || rows < 1 || cols > 32 || rows > 32 || cols * rows > 32)
 		return -1;
-	set_workspace_count(count);
+	BPrivate::set_workspaces_layout(static_cast<uint32>(cols),
+		static_cast<uint32>(rows));
 	return 0;
 }
 

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnimationExt, App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -28,8 +29,8 @@ use renku_mission_control::instance::{ToggleAction, pid_file_path, toggle_acquir
 use renku_mission_control::shortcuts;
 use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
 use renku_mission_control::workspaces::{
-    MAX_WORKSPACES, StripDropTarget, WORKSPACE_STRIP_HEIGHT, WorkspaceStripLayout,
-    compute_workspace_strip, hit_test_strip_drop,
+    StripDropTarget, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
+    hit_test_strip_drop,
 };
 use smallvec::smallvec;
 use std::collections::HashMap;
@@ -162,15 +163,18 @@ fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<Re
 
 struct InitialSnapshot {
     metrics: DesktopMetrics,
-    workspace_count: usize,
+    grid: WorkspaceGrid,
     active_workspace: usize,
     windows_by_ws: Vec<Vec<NativeWindowInfo>>,
     visuals: HashMap<i32, WindowVisual>,
 }
 
-fn capture_initial_snapshot() -> InitialSnapshot {
+fn capture_initial_snapshot(grid_override: Option<WorkspaceGrid>) -> InitialSnapshot {
     let metrics = bridge::query_desktop_metrics();
-    let (workspace_count, active_workspace) = bridge::workspace_info();
+    let (live_grid, live_active) = bridge::workspace_layout();
+    let grid = grid_override.unwrap_or(live_grid);
+    let workspace_count = grid.total();
+    let active_workspace = live_active.min(workspace_count.saturating_sub(1));
     bridge::keep_window_previews(true);
 
     let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
@@ -178,7 +182,11 @@ fn capture_initial_snapshot() -> InitialSnapshot {
     let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
 
     for ws in 0..workspace_count {
-        let list = bridge::list_windows(ws as i32);
+        let list = if ws < live_grid.total() {
+            bridge::list_windows(ws as i32)
+        } else {
+            Vec::new()
+        };
         for win in &list {
             if visuals.contains_key(&win.token) {
                 continue;
@@ -219,7 +227,7 @@ fn capture_initial_snapshot() -> InitialSnapshot {
 
     InitialSnapshot {
         metrics,
-        workspace_count,
+        grid,
         active_workspace,
         windows_by_ws,
         visuals,
@@ -230,7 +238,7 @@ struct MissionControlView {
     palette: Palette,
     catalog: Catalog,
     metrics: DesktopMetrics,
-    workspace_count: usize,
+    grid: WorkspaceGrid,
     active_workspace: usize,
     windows_by_ws: Vec<Vec<NativeWindowInfo>>,
     visuals: HashMap<i32, WindowVisual>,
@@ -275,28 +283,31 @@ impl MissionControlView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let mut timeline = MissionTimeline::new(WORKSPACE_STRIP_HEIGHT, config.reduce_motion);
-        let pose = timeline.advance(0.0);
-
         let active_workspace = config
             .initial_workspace
-            .filter(|&w| w < snapshot.workspace_count)
+            .filter(|&w| w < snapshot.grid.total())
             .unwrap_or(snapshot.active_workspace);
+
+        let initial_strip = compute_workspace_strip(
+            snapshot.metrics.screen.w,
+            snapshot.metrics.screen.h,
+            snapshot.grid,
+            active_workspace,
+            &[],
+        );
+        let mut timeline = MissionTimeline::new(initial_strip.strip_rect.h, config.reduce_motion);
+        let pose = timeline.advance(0.0);
 
         let mut view = Self {
             palette,
             catalog,
             metrics: snapshot.metrics,
-            workspace_count: snapshot.workspace_count,
+            grid: snapshot.grid,
             active_workspace,
             windows_by_ws: snapshot.windows_by_ws,
             visuals: snapshot.visuals,
             slots: Vec::new(),
-            strip_layout: WorkspaceStripLayout {
-                strip_rect: Rect::new(0.0, 0.0, snapshot.metrics.screen.w, WORKSPACE_STRIP_HEIGHT),
-                tiles: Vec::new(),
-                add_button_rect: None,
-            },
+            strip_layout: initial_strip,
             selected_idx: None,
             hovered_token: None,
             hovered_ws: None,
@@ -334,16 +345,17 @@ impl MissionControlView {
         self.strip_layout = compute_workspace_strip(
             sw,
             sh,
-            self.workspace_count,
+            self.grid,
             self.active_workspace,
             &mini_lists,
         );
 
+        let strip_h = self.strip_layout.strip_rect.h;
         let viewport = Rect::new(
             0.0,
-            WORKSPACE_STRIP_HEIGHT,
+            strip_h,
             sw,
-            (sh - WORKSPACE_STRIP_HEIGHT - 36.0).max(200.0),
+            (sh - strip_h - 36.0).max(200.0),
         );
         let ws_windows = self
             .windows_by_ws
@@ -406,7 +418,7 @@ impl MissionControlView {
     }
 
     fn switch_workspace(&mut self, ws: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ws >= self.workspace_count || ws == self.active_workspace {
+        if ws >= self.grid.total() || ws == self.active_workspace {
             return;
         }
         self.active_workspace = ws;
@@ -431,7 +443,7 @@ impl MissionControlView {
         self.recompute_layouts();
         self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
         // Play a crisp enter animation for the newly selected workspace's cards.
-        self.timeline = MissionTimeline::new(WORKSPACE_STRIP_HEIGHT, self.reduce_motion);
+        self.timeline = MissionTimeline::new(self.strip_layout.strip_rect.h, self.reduce_motion);
         self.last_frame_at = Instant::now();
         self.pose = self.timeline.advance(0.0);
         if self.timeline.is_animating() {
@@ -440,33 +452,76 @@ impl MissionControlView {
         cx.notify();
     }
 
-    fn add_workspace(&mut self, cx: &mut Context<Self>) -> Option<usize> {
-        if self.workspace_count >= MAX_WORKSPACES {
-            return None;
+    fn resize_grid(&mut self, new_cols: usize, new_rows: usize, cx: &mut Context<Self>) -> bool {
+        if new_cols == 0
+            || new_rows == 0
+            || new_cols.saturating_mul(new_rows) > renku_mission_control::workspaces::MAX_WORKSPACES
+        {
+            return false;
         }
-        let new_count = self.workspace_count + 1;
-        bridge::set_workspace_count(new_count);
-        self.workspace_count = new_count;
-        self.windows_by_ws.push(Vec::new());
+        let next = WorkspaceGrid::new(new_cols, new_rows);
+        if next == self.grid {
+            return false;
+        }
+        let old_total = self.grid.total();
+        let new_total = next.total();
+
+        // Migrate any windows beyond the new total onto the last surviving workspace.
+        if new_total < old_total {
+            let fallback = new_total - 1;
+            for src_ws in new_total..old_total {
+                if let Some(list) = self.windows_by_ws.get(src_ws).cloned() {
+                    for mut win in list {
+                        bridge::move_window_to_workspace(win.token, fallback);
+                        win.workspaces = 1u32 << (fallback as u32);
+                        if let Some(vis) = self.visuals.get_mut(&win.token) {
+                            vis.info.workspaces = win.workspaces;
+                        }
+                        self.windows_by_ws[fallback].push(win);
+                    }
+                }
+            }
+            self.windows_by_ws.truncate(new_total);
+        } else {
+            self.windows_by_ws.resize_with(new_total, Vec::new);
+        }
+
+        bridge::set_workspace_layout(next);
+        self.grid = next;
+        if self.active_workspace >= new_total {
+            self.active_workspace = new_total - 1;
+            bridge::activate_workspace(self.active_workspace);
+        }
         self.recompute_layouts();
         cx.notify();
-        Some(new_count - 1)
+        true
+    }
+
+    fn add_column(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.grid.can_add_column() {
+            return None;
+        }
+        let target_row = self.active_workspace / self.grid.columns;
+        let new_cols = self.grid.columns + 1;
+        if !self.resize_grid(new_cols, self.grid.rows, cx) {
+            return None;
+        }
+        Some(target_row * new_cols + (new_cols - 1))
     }
 
     fn remove_empty_workspace(&mut self, ws: usize, cx: &mut Context<Self>) {
-        if self.workspace_count <= 1 || ws >= self.workspace_count {
+        if self.grid.rows != 1 || self.grid.columns <= 1 || ws >= self.grid.total() {
             return;
         }
         if !self.windows_by_ws[ws].is_empty() {
             return;
         }
-        // Shift windows on workspaces > ws down by one so removing an interior empty
-        // workspace preserves every window's relative space.
+        let total = self.grid.total();
         for (src_ws, list) in self
             .windows_by_ws
             .iter()
             .enumerate()
-            .take(self.workspace_count)
+            .take(total)
             .skip(ws + 1)
         {
             for win in list {
@@ -474,10 +529,11 @@ impl MissionControlView {
             }
         }
         self.windows_by_ws.remove(ws);
-        self.workspace_count -= 1;
-        bridge::set_workspace_count(self.workspace_count);
-        if self.active_workspace >= self.workspace_count {
-            self.active_workspace = self.workspace_count - 1;
+        let next = WorkspaceGrid::new(self.grid.columns - 1, 1);
+        self.grid = next;
+        bridge::set_workspace_layout(next);
+        if self.active_workspace >= next.total() {
+            self.active_workspace = next.total() - 1;
             bridge::activate_workspace(self.active_workspace);
         } else if ws < self.active_workspace {
             self.active_workspace -= 1;
@@ -488,15 +544,11 @@ impl MissionControlView {
     }
 
     fn move_window_card(&mut self, token: i32, target_ws: usize, cx: &mut Context<Self>) {
-        if target_ws >= self.workspace_count {
-            return;
-        }
-        if target_ws == self.active_workspace {
+        if target_ws >= self.grid.total() || target_ws == self.active_workspace {
             return;
         }
         bridge::move_window_to_workspace(token, target_ws);
 
-        // Update local state immediately so both strip thumbnails and grid refresh live.
         let mut extracted: Option<NativeWindowInfo> = None;
         for list in &mut self.windows_by_ws {
             if let Some(pos) = list.iter().position(|w| w.token == token) {
@@ -562,7 +614,7 @@ impl MissionControlView {
                     && d >= 1
                 {
                     let ws = (d - 1) as usize;
-                    if ws < self.workspace_count {
+                    if ws < self.grid.total() {
                         self.switch_workspace(ws, window, cx);
                     }
                 }
@@ -602,7 +654,7 @@ impl MissionControlView {
                     self.move_window_card(drag.token, ws, cx);
                 }
                 Some(StripDropTarget::CreateWorkspace) => {
-                    if let Some(new_ws) = self.add_workspace(cx) {
+                    if let Some(new_ws) = self.add_column(cx) {
                         self.move_window_card(drag.token, new_ws, cx);
                     }
                 }
@@ -618,7 +670,8 @@ impl MissionControlView {
 
     fn render_workspace_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let strip_h = WORKSPACE_STRIP_HEIGHT;
+        let strip_h = self.strip_layout.strip_rect.h;
+        let compact = self.strip_layout.compact_labels;
         let active_drop = self.drag.as_ref().and_then(|d| d.drop_target);
         let is_dragging = self.drag.as_ref().is_some_and(|d| d.active);
 
@@ -668,11 +721,11 @@ impl MissionControlView {
             // Miniature window rectangles inside each workspace 16:9 thumbnail
             // (drawn back-to-front so the active frontmost window sits on top).
             for mw in tile.mini_windows.iter().rev() {
-                let inset_x = mw.rect.x.clamp(3.0, (tile.rect.w - 11.0).max(3.0));
-                let inset_y = mw.rect.y.clamp(3.0, (tile.rect.h - 9.0).max(3.0));
-                let inset_w = mw.rect.w.min((tile.rect.w - inset_x - 3.0).max(6.0));
-                let inset_h = mw.rect.h.min((tile.rect.h - inset_y - 3.0).max(5.0));
-                let tab_w = (inset_w * 0.42).clamp(6.0, 26.0);
+                let inset_x = mw.rect.x.clamp(2.0, (tile.rect.w - 8.0).max(2.0));
+                let inset_y = mw.rect.y.clamp(2.0, (tile.rect.h - 7.0).max(2.0));
+                let inset_w = mw.rect.w.min((tile.rect.w - inset_x - 2.0).max(5.0));
+                let inset_h = mw.rect.h.min((tile.rect.h - inset_y - 2.0).max(4.0));
+                let tab_w = (inset_w * 0.42).clamp(5.0, 26.0);
                 let mini_bg = if p.is_dark { 0x2F2F2F } else { 0xF5F5F5 };
                 let mini_border = if p.is_dark { 0x5E5E5E } else { 0x555555 };
                 thumb = thumb.child(
@@ -687,7 +740,7 @@ impl MissionControlView {
                         .child(
                             div()
                                 .w(px(tab_w))
-                                .h(px(3.0))
+                                .h(px(if tile.rect.h >= 44.0 { 3.0 } else { 2.0 }))
                                 .bg(rgb(if mw.is_active { HAIKU_GOLD_HEX } else { 0xD8B43C })),
                         )
                         .child(
@@ -701,6 +754,28 @@ impl MissionControlView {
                 );
             }
 
+            // Compact numbered badge inside multi-row or dense thumbnails so
+            // arbitrary `cols × rows` grids (up to 32) stay crisp and unclipped.
+            if compact && tile.rect.h >= 24.0 && tile.rect.w >= 40.0 {
+                thumb = thumb.child(
+                    div()
+                        .absolute()
+                        .right(px(3.0))
+                        .bottom(px(3.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgba(if tile.is_active {
+                            rgb_alpha(HAIKU_GOLD_HEX, 0.92)
+                        } else {
+                            rgb_alpha(0x0B1420, 0.68)
+                        }))
+                        .text_size(px(10.0))
+                        .text_color(rgb(if tile.is_active { 0x111111 } else { 0xFFFFFF }))
+                        .child(SharedString::from(format!("{}", ws_idx + 1))),
+                );
+            }
+
             // Drop-target golden tint overlay during window drag
             if is_drop {
                 thumb = thumb.child(
@@ -711,7 +786,7 @@ impl MissionControlView {
                 );
             }
 
-            // Hover close button for empty workspaces (when > 1 workspace exists)
+            // Hover close button for empty workspaces on single-row strips
             if tile.can_remove && is_hovered && !is_dragging {
                 let close_ws = ws_idx;
                 thumb = thumb.child(
@@ -745,7 +820,6 @@ impl MissionControlView {
                 );
             }
 
-            let label = self.catalog.workspace_label(ws_idx + 1);
             let tile_x = tile.rect.x;
             let tile_y = tile.rect.y;
             let tile_w = tile.rect.w;
@@ -760,7 +834,7 @@ impl MissionControlView {
                 .to(target_scale)
                 .with_epsilon(0.002);
 
-            let slot_node = div()
+            let mut slot_inner = div()
                 .id(("mc-ws-tile", ws_idx))
                 .cursor_pointer()
                 .absolute()
@@ -783,26 +857,36 @@ impl MissionControlView {
                 .flex_col()
                 .items_center()
                 .gap(px(5.0))
-                .child(thumb)
-                .child(
+                .child(thumb);
+
+            if !compact {
+                let label = self.catalog.workspace_label(ws_idx + 1);
+                slot_inner = slot_inner.child(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(text_col))
                         .whitespace_nowrap()
                         .child(SharedString::from(label)),
-                )
-                .with_spring(("mc-ws-spring", ws_idx), spring, move |el, scale| {
-                    let lift = (scale - 1.0) * 32.0;
+                );
+            }
+
+            let extra_h = if compact { 0.0 } else { 20.0 };
+            let slot_node = slot_inner.with_spring(
+                ("mc-ws-spring", ws_idx),
+                spring,
+                move |el, scale| {
+                    let lift = (scale - 1.0) * 28.0;
                     el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
                         .top(px(tile_y - lift))
                         .w(px(tile_w * scale))
-                        .h(px((tile_h + 20.0) * scale))
-                });
+                        .h(px((tile_h + extra_h) * scale))
+                },
+            );
 
             bar = bar.child(slot_node);
         }
 
-        // Translucent frosted `+` add-workspace button
+        // Quick `+` add-column / drop-to-create button beside the grid
         if let Some(add_rect) = self.strip_layout.add_button_rect {
             let is_drop = active_drop == Some(StripDropTarget::CreateWorkspace);
             bar = bar.child(
@@ -834,7 +918,7 @@ impl MissionControlView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            let _ = this.add_workspace(cx);
+                            let _ = this.add_column(cx);
                         }),
                     )
                     .child(
@@ -849,7 +933,162 @@ impl MissionControlView {
             );
         }
 
+        // Frosted right-aligned `Columns − N +` / `Rows − M +` grid stepper so
+        // users can shape any RenkuOS workspace matrix (up to 32 workspaces).
+        bar = bar.child(self.render_grid_controls(strip_h, cx));
+
         bar
+    }
+
+    fn render_grid_controls(&self, strip_h: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let g = self.grid;
+        let cols_minus_ok = g.can_remove_column();
+        let cols_plus_ok = g.can_add_column();
+        let rows_minus_ok = g.can_remove_row();
+        let rows_plus_ok = g.can_add_row();
+
+        let make_stepper_btn = |id: &'static str, icon: McIcon, enabled: bool| {
+            let fg = if enabled { p.strip_text } else { 0x808A96 };
+            div()
+                .id(id)
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(3.0))
+                .bg(rgba(if enabled {
+                    p.btn_bg_rgba
+                } else {
+                    rgb_alpha(0xFFFFFF, 0.05)
+                }))
+                .border_1()
+                .border_color(rgba(if enabled {
+                    p.btn_border_rgba
+                } else {
+                    rgb_alpha(0xFFFFFF, 0.12)
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(mc_icon_image(icon, 11, fg)).w(px(11.0)).h(px(11.0)))
+        };
+
+        let col_minus = make_stepper_btn("mc-cols-minus", McIcon::Minus, cols_minus_ok)
+            .when(cols_minus_ok, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resize_grid(this.grid.columns - 1, this.grid.rows, cx);
+                        }),
+                    )
+            });
+
+        let col_plus = make_stepper_btn("mc-cols-plus", McIcon::Plus, cols_plus_ok)
+            .when(cols_plus_ok, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resize_grid(this.grid.columns + 1, this.grid.rows, cx);
+                        }),
+                    )
+            });
+
+        let row_minus = make_stepper_btn("mc-rows-minus", McIcon::Minus, rows_minus_ok)
+            .when(rows_minus_ok, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resize_grid(this.grid.columns, this.grid.rows - 1, cx);
+                        }),
+                    )
+            });
+
+        let row_plus = make_stepper_btn("mc-rows-plus", McIcon::Plus, rows_plus_ok)
+            .when(rows_plus_ok, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.resize_grid(this.grid.columns, this.grid.rows + 1, cx);
+                        }),
+                    )
+            });
+
+        let make_row = |label: String, value: usize, minus_btn, plus_btn| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(p.strip_subtext))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(minus_btn)
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .text_color(rgb(p.strip_text))
+                                .child(SharedString::from(format!("{value}"))),
+                        )
+                        .child(plus_btn),
+                )
+        };
+
+        let box_h = 66.0f32;
+        let top_y = ((strip_h - box_h) * 0.5).max(8.0);
+        div()
+            .id("mc-grid-controls")
+            .absolute()
+            .right(px(16.0))
+            .top(px(top_y))
+            .w(px(174.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(5.0))
+            .bg(rgba(rgb_alpha(0xFFFFFF, if p.is_dark { 0.06 } else { 0.10 })))
+            .border_1()
+            .border_color(rgba(p.strip_border_rgba))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(make_row(
+                self.catalog.tr("Columns").to_string(),
+                g.columns,
+                col_minus,
+                col_plus,
+            ))
+            .child(make_row(
+                self.catalog.tr("Rows").to_string(),
+                g.rows,
+                row_minus,
+                row_plus,
+            ))
     }
 
     fn render_window_cards(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
@@ -1061,12 +1300,13 @@ impl MissionControlView {
     fn render_empty_state(&self) -> impl IntoElement {
         let p = &self.palette;
         let alpha = self.pose.pill_alpha;
+        let strip_h = self.strip_layout.strip_rect.h;
         div()
             .absolute()
             .left(px(0.0))
-            .top(px(WORKSPACE_STRIP_HEIGHT))
+            .top(px(strip_h))
             .w(px(self.metrics.screen.w))
-            .h(px((self.metrics.screen.h - WORKSPACE_STRIP_HEIGHT).max(200.0)))
+            .h(px((self.metrics.screen.h - strip_h).max(200.0)))
             .flex()
             .flex_col()
             .items_center()
@@ -1328,6 +1568,11 @@ fn main() {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .map(|n| n - 1);
+    let grid_override = args
+        .iter()
+        .position(|a| a == "--grid")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| WorkspaceGrid::parse(s));
 
     let (action, _guard) = toggle_acquire(pid_file_path());
     if action == ToggleAction::ClosedExisting {
@@ -1345,7 +1590,7 @@ fn main() {
         };
 
         // Capture live window previews BEFORE our fullscreen overlay opens!
-        let snapshot = capture_initial_snapshot();
+        let snapshot = capture_initial_snapshot(grid_override);
         let screen = snapshot.metrics.screen;
 
         let options = WindowOptions {

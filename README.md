@@ -6,13 +6,13 @@ Live **Mission Control / Exposé** window overview, interactive **16:9 workspace
 
 ## Screenshots
 
-| Light Mode (Exposé + Workspace Strip) | Dark Mode |
+| Light Mode (Exposé + Translucent Bar) | Multi-Row Workspace Grid (`3×2`) |
 | :---: | :---: |
-| ![Mission Control Light Mode](docs/screenshots/mission-control-light.png) | ![Mission Control Dark Mode](docs/screenshots/mission-control-dark.png) |
+| ![Mission Control Light Mode](docs/screenshots/mission-control-light.png) | ![Mission Control 3x2 Grid](docs/screenshots/mission-control-grid-3x2.png) |
 
-| French Localization (`fr_FR`) | Empty Workspace |
+| Dark Mode (`4×3` Grid) | French Localization (`fr_FR`) |
 | :---: | :---: |
-| ![Mission Control French](docs/screenshots/mission-control-fr.png) | ![Mission Control Empty Workspace](docs/screenshots/mission-control-empty.png) |
+| ![Mission Control Dark 4x3](docs/screenshots/mission-control-dark.png) | ![Mission Control French](docs/screenshots/mission-control-fr.png) |
 
 ---
 
@@ -20,7 +20,7 @@ Live **Mission Control / Exposé** window overview, interactive **16:9 workspace
 
 - **Live Exposé Window Overview**: Scales every open window on the current workspace into a non-overlapping, aspect-ratio-preserving grid using `BPrivate::get_window_preview` (keeping Haiku's golden window tabs and chrome intact) with native HVIF app icons inside beveled title pills.
 - **60/120Hz Physics & Keyframe Animations**: Smooth enter/exit window morphs (`keyframe` `EaseOutQuint` / `EaseInOutCubic` + staggered title-pill reveal) paired with GPUI's native analytical `SpringAnimation` for velocity-preserving hover and keyboard-selection lift, with full `--reduce-motion` support and **0.0% idle CPU**.
-- **Interactive Semi-Transparent 16:9 Workspace Strip**: Translucent macOS-style frosted top bar showing all workspaces with live miniature window silhouettes, click to switch, click `+` to create workspaces (up to 16), hover empty spaces to remove them (`×`), or **drag any window thumbnail directly onto another workspace (or `+`)** to move it.
+- **Arbitrary `Columns × Rows` Semi-Transparent Workspace Grid (up to 32 Spaces)**: Translucent macOS-style frosted top bar rendering RenkuOS's true 2D `columns × rows` workspace layout (`BPrivate::get_workspaces_layout` / `set_workspaces_layout`) with live miniature window silhouettes, inline frosted `Columns −/+` and `Rows −/+` steppers, quick `+` column button, hover `×` remove on single-row empty spaces, and **drag-and-drop window transfer onto any `(col, row)` workspace cell or `+`**.
 - **Global Triggers & Keyboard Window Snapping**:
   - `F3` or `Ctrl+Up` (or macOS-style **4-finger swipe up**) toggles Mission Control.
   - `Ctrl+Alt+Left` / `Right` / `Up` / `Down` snaps the active window to left half, right half, maximize, or centered Deskbar-aware bounds.
@@ -61,6 +61,7 @@ renku-mission-control --install-shortcuts  # Register F3, Ctrl+Up, and Ctrl+Alt+
 renku-mission-control --snap left          # Snap active window (left|right|top-left|top-right|bottom-left|bottom-right|maximize|center)
 renku-mission-control --appearance dark    # Preview in Dark Mode (light|dark)
 renku-mission-control --locale fr          # Preview in a specific locale (en|fr|de|es|ja)
+renku-mission-control --grid 3x2           # Preview an arbitrary columns×rows workspace grid (up to 32)
 renku-mission-control --reduce-motion      # Disable enter/exit animations
 ```
 

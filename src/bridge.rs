@@ -4,6 +4,7 @@
 //! Safe FFI façade for RenkuOS Mission Control & Window Snapping native APIs.
 
 use crate::expose_layout::Rect;
+use crate::workspaces::WorkspaceGrid;
 
 #[derive(Debug, Clone)]
 pub struct NativeWindowInfo {
@@ -96,9 +97,13 @@ mod ffi {
 
     unsafe extern "C" {
         pub fn renku_mc_query_desktop_metrics(out: *mut McDesktopMetrics) -> i32;
-        pub fn renku_mc_workspace_info(out_count: *mut i32, out_current: *mut i32) -> i32;
+        pub fn renku_mc_workspace_layout(
+            out_cols: *mut i32,
+            out_rows: *mut i32,
+            out_current: *mut i32,
+        ) -> i32;
         pub fn renku_mc_activate_workspace(index: i32) -> i32;
-        pub fn renku_mc_set_workspace_count(count: i32) -> i32;
+        pub fn renku_mc_set_workspace_layout(cols: i32, rows: i32) -> i32;
         pub fn renku_mc_keep_previews(keep: u8) -> i32;
         pub fn renku_mc_list_windows(
             workspace: i32,
@@ -182,19 +187,23 @@ pub fn query_desktop_metrics() -> DesktopMetrics {
     DesktopMetrics::default()
 }
 
-pub fn workspace_info() -> (usize, usize) {
+pub fn workspace_layout() -> (WorkspaceGrid, usize) {
     #[cfg(target_os = "haiku")]
     {
-        let mut count: i32 = 4;
+        let mut cols: i32 = 2;
+        let mut rows: i32 = 1;
         let mut current: i32 = 0;
         // SAFETY: valid out pointers.
-        if unsafe { ffi::renku_mc_workspace_info(&mut count, &mut current) } == 0 && count > 0 {
-            let c = (count as usize).clamp(1, 16);
-            let cur = (current.max(0) as usize).min(c - 1);
-            return (c, cur);
+        if unsafe { ffi::renku_mc_workspace_layout(&mut cols, &mut rows, &mut current) } == 0
+            && cols > 0
+            && rows > 0
+        {
+            let grid = WorkspaceGrid::new(cols as usize, rows as usize);
+            let cur = (current.max(0) as usize).min(grid.total() - 1);
+            return (grid, cur);
         }
     }
-    (3, 0)
+    (WorkspaceGrid::new(3, 1), 0)
 }
 
 pub fn activate_workspace(index: usize) -> bool {
@@ -210,15 +219,17 @@ pub fn activate_workspace(index: usize) -> bool {
     }
 }
 
-pub fn set_workspace_count(count: usize) -> bool {
+pub fn set_workspace_layout(grid: WorkspaceGrid) -> bool {
     #[cfg(target_os = "haiku")]
     {
         // SAFETY: bounds checked in C++.
-        return unsafe { ffi::renku_mc_set_workspace_count(count as i32) } == 0;
+        return unsafe {
+            ffi::renku_mc_set_workspace_layout(grid.columns as i32, grid.rows as i32)
+        } == 0;
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = count;
+        let _ = grid;
         false
     }
 }
