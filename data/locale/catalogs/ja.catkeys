@@ -1,0 +1,12 @@
+1	japanese	x-vnd.RenkuOS-MissionControl	0
+Mission Control	MissionControl		Mission Control
+Workspace	MissionControl		ワークスペース
+Add Workspace	MissionControl		ワークスペースを追加
+Remove Workspace	MissionControl		ワークスペースを削除
+New Workspace	MissionControl		新規ワークスペース
+Drop on a workspace to move	MissionControl		ワークスペースにドロップして移動
+No open windows	MissionControl		開いているウィンドウはありません
+Open an application or switch workspaces above.	MissionControl		アプリを開くか、上のワークスペースを切り替えてください。
+Minimized	MissionControl		最小化
+Untitled Window	MissionControl		名称未設定ウィンドウ
+Click a window to switch · Esc to close	MissionControl		ウィンドウをクリックして切替 · Esc で閉じる

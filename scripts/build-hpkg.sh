@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Package RenkuMissionControl (GPUI app, CLI symlink, HVIF icon, Deskbar menu
+# entry, and 5 .catkeys locales) as a standalone RenkuOS x86_64 .hpkg archive.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${VERSION:-0.1.0}"
+HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
+TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
+
+MC_BIN="${MC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-mission-control}"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
+
+PACKAGE_TOOL="${PACKAGE_TOOL:-$TOOLS_DIR/package/package}"
+RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"
+XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"
+RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
+SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
+
+export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+
+if [[ ! -f "$MC_BIN" ]]; then
+  echo "Error: missing binary $MC_BIN. Build first with:" >&2
+  echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
+  exit 1
+fi
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+mkdir -p "$STAGE_DIR/apps"
+mkdir -p "$STAGE_DIR/bin"
+mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
+mkdir -p "$STAGE_DIR/data/licenses"
+mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl"
+mkdir -p "$OUT_DIR"
+
+cp "$MC_BIN" "$STAGE_DIR/apps/RenkuMissionControl"
+chmod 0755 "$STAGE_DIR/apps/RenkuMissionControl"
+
+# Embed native Haiku HVIF icon, app_signature, app_flags & BFS attributes
+RSRC_TMP="$STAGE_DIR/RenkuMissionControl.rsrc"
+"$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
+"$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+if [[ -x "$RESATTR_TOOL" ]]; then
+  "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+fi
+if [[ -x "$SETTYPE_TOOL" ]]; then
+  "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/RenkuMissionControl"
+fi
+rm -f "$RSRC_TMP"
+
+ln -sf "../apps/RenkuMissionControl" "$STAGE_DIR/bin/renku-mission-control"
+ln -sf "../../../../apps/RenkuMissionControl" "$STAGE_DIR/data/deskbar/menu/Applications/Mission Control"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
+cp "$ROOT_DIR"/data/locale/catalogs/*.catkeys \
+  "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/"
+
+sed "s/@VERSION@/$VERSION/g" "$ROOT_DIR/packaging/PackageInfo.in" > "$STAGE_DIR/.PackageInfo"
+
+HPKG_PATH="$OUT_DIR/renku_mission_control-${VERSION}-1-x86_64.hpkg"
+rm -f "$HPKG_PATH"
+"$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
+
+echo "[OK] Built package: $HPKG_PATH"
+"$PACKAGE_TOOL" list "$HPKG_PATH"

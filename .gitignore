@@ -1,0 +1,4 @@
+/target
+/dist/*.hpkg
+*.rsrc
+.DS_Store

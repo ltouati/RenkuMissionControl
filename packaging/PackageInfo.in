@@ -1,0 +1,27 @@
+name			renku_mission_control
+version			@VERSION@-1
+architecture		x86_64
+summary			"Mission Control live window overview, workspace strip, and window snapping for RenkuOS"
+description		"RenkuMissionControl brings an animated GPUI Mission Control / Exposé live window overview, a 16:9 interactive workspace strip with drag-and-drop and dynamic workspace creation/removal, and keyboard window snapping shortcuts (F3, Ctrl+Up, Ctrl+Alt+Arrows) to RenkuOS."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_mission_control = @VERSION@
+	app:RenkuMissionControl = @VERSION@
+	cmd:renku_mission_control = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuMissionControl"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuMissionControl"
+}

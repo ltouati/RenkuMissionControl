@@ -1,0 +1,22 @@
+[package]
+name = "renku-mission-control"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "GPUI Mission Control / Exposé live window overview, workspace switcher, and keyboard window snapping for RenkuOS"
+
+[[bin]]
+name = "renku-mission-control"
+path = "src/bin/renku-mission-control.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+keyframe = "1.1.1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+smallvec = "1"
+
+[build-dependencies]
+cc = "1"

@@ -1,0 +1,12 @@
+1	german	x-vnd.RenkuOS-MissionControl	0
+Mission Control	MissionControl		Mission Control
+Workspace	MissionControl		Arbeitsfläche
+Add Workspace	MissionControl		Arbeitsfläche hinzufügen
+Remove Workspace	MissionControl		Arbeitsfläche entfernen
+New Workspace	MissionControl		Neue Arbeitsfläche
+Drop on a workspace to move	MissionControl		Auf Arbeitsfläche ziehen zum Verschieben
+No open windows	MissionControl		Keine offenen Fenster
+Open an application or switch workspaces above.	MissionControl		Öffnen Sie eine App oder wechseln Sie oben die Arbeitsfläche.
+Minimized	MissionControl		Minimiert
+Untitled Window	MissionControl		Unbenanntes Fenster
+Click a window to switch · Esc to close	MissionControl		Fenster anklicken · Esc zum Schließen

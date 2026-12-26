@@ -1,0 +1,12 @@
+1	french	x-vnd.RenkuOS-MissionControl	0
+Mission Control	MissionControl		Mission Control
+Workspace	MissionControl		Espace
+Add Workspace	MissionControl		Ajouter un espace
+Remove Workspace	MissionControl		Supprimer l'espace
+New Workspace	MissionControl		Nouvel espace
+Drop on a workspace to move	MissionControl		Déposez sur un espace pour déplacer
+No open windows	MissionControl		Aucune fenêtre ouverte
+Open an application or switch workspaces above.	MissionControl		Ouvrez une application ou changez d'espace ci-dessus.
+Minimized	MissionControl		Réduite
+Untitled Window	MissionControl		Fenêtre sans titre
+Click a window to switch · Esc to close	MissionControl		Cliquez sur une fenêtre · Échap pour fermer

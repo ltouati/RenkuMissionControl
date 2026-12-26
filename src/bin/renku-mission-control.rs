@@ -1,0 +1,1362 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! RenkuOS Mission Control — fullscreen GPUI live window overview (Exposé),
+//! interactive 16:9 workspace strip with drag-and-drop, smooth `keyframe` +
+//! GPUI `SpringAnimation` 60/120Hz animations, and keyboard window snapping.
+
+#![forbid(unsafe_code)]
+
+use gpui::{
+    AnimationExt, App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div,
+    hsla, img, point, px, rgb, rgba, size,
+};
+use image::{Frame, RgbaImage};
+use renku_kit::HaikuTheme;
+use renku_mission_control::animation::{MissionTimeline, TimelinePhase, TimelinePose, interpolate_rect};
+use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
+use renku_mission_control::expose_layout::{
+    ExposeConfig, ExposeSlot, NavDirection, Rect, WindowCardInput, navigate_slots,
+    solve_expose_layout,
+};
+use renku_mission_control::i18n::Catalog;
+use renku_mission_control::icons::{McIcon, mc_icon_image};
+use renku_mission_control::instance::{ToggleAction, pid_file_path, toggle_acquire};
+use renku_mission_control::shortcuts;
+use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
+use renku_mission_control::workspaces::{
+    MAX_WORKSPACES, StripDropTarget, WORKSPACE_STRIP_HEIGHT, WorkspaceStripLayout,
+    compute_workspace_strip, hit_test_strip_drop,
+};
+use smallvec::smallvec;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
+const DRAG_THRESHOLD_PX: f32 = 8.0;
+
+#[derive(Clone)]
+struct WindowVisual {
+    info: NativeWindowInfo,
+    preview: Option<Arc<RenderImage>>,
+    preview_w: f32,
+    preview_h: f32,
+    icon: Option<Arc<RenderImage>>,
+}
+
+#[derive(Clone)]
+struct DragState {
+    token: i32,
+    title: String,
+    preview: Option<Arc<RenderImage>>,
+    preview_w: f32,
+    preview_h: f32,
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    active: bool,
+    drop_target: Option<StripDropTarget>,
+}
+
+struct Palette {
+    backdrop_base: u32,
+    strip_bg: u32,
+    strip_border: u32,
+    strip_text: u32,
+    strip_subtext: u32,
+    btn_bg: u32,
+    btn_hover: u32,
+    btn_border: u32,
+    pill_bg: u32,
+    pill_border: u32,
+    pill_text: u32,
+    card_fallback_bg: u32,
+    card_fallback_border: u32,
+    hint_bg: u32,
+    hint_text: u32,
+    is_dark: bool,
+}
+
+impl Palette {
+    fn from_theme(theme: &HaikuTheme, desktop_bg_rgb: u32, force_dark: Option<bool>) -> Self {
+        let is_dark = force_dark.unwrap_or_else(|| {
+            let p = theme.panel_bg;
+            let lum = 0.2126 * ((p >> 16) & 0xFF) as f32
+                + 0.7152 * ((p >> 8) & 0xFF) as f32
+                + 0.0722 * (p & 0xFF) as f32;
+            lum < 128.0
+        });
+        if is_dark {
+            Self {
+                backdrop_base: darken_rgb(desktop_bg_rgb, 0.45),
+                strip_bg: 0x2B2B2B,
+                strip_border: 0x454545,
+                strip_text: 0xECECEC,
+                strip_subtext: 0xB0B0B0,
+                btn_bg: 0x3A3A3A,
+                btn_hover: 0x4A4A4A,
+                btn_border: 0x5A5A5A,
+                pill_bg: 0x323232,
+                pill_border: 0x585858,
+                pill_text: 0xF0F0F0,
+                card_fallback_bg: 0x262626,
+                card_fallback_border: 0x4E4E4E,
+                hint_bg: 0x1E1E1E,
+                hint_text: 0xD8D8D8,
+                is_dark: true,
+            }
+        } else {
+            Self {
+                backdrop_base: desktop_bg_rgb,
+                strip_bg: 0xDCDCDC,
+                strip_border: 0x9A9A9A,
+                strip_text: 0x111111,
+                strip_subtext: 0x444444,
+                btn_bg: 0xE8E8E8,
+                btn_hover: 0xF2F2F2,
+                btn_border: 0x9A9A9A,
+                pill_bg: 0xE6E6E6,
+                pill_border: 0x9A9A9A,
+                pill_text: 0x111111,
+                card_fallback_bg: 0xEFEFEF,
+                card_fallback_border: 0x9A9A9A,
+                hint_bg: 0x222222,
+                hint_text: 0xF4F4F4,
+                is_dark: false,
+            }
+        }
+    }
+}
+
+fn darken_rgb(color: u32, factor: f32) -> u32 {
+    let r = (((color >> 16) & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
+    let g = (((color >> 8) & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
+    let b = ((color & 0xFF) as f32 * factor).clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn rgb_alpha(color: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (color << 8) | a
+}
+
+fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let img = RgbaImage::from_raw(width, height, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
+struct InitialSnapshot {
+    metrics: DesktopMetrics,
+    workspace_count: usize,
+    active_workspace: usize,
+    windows_by_ws: Vec<Vec<NativeWindowInfo>>,
+    visuals: HashMap<i32, WindowVisual>,
+}
+
+fn capture_initial_snapshot() -> InitialSnapshot {
+    let metrics = bridge::query_desktop_metrics();
+    let (workspace_count, active_workspace) = bridge::workspace_info();
+    bridge::keep_window_previews(true);
+
+    let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
+    let mut visuals: HashMap<i32, WindowVisual> = HashMap::new();
+    let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
+
+    for ws in 0..workspace_count {
+        let list = bridge::list_windows(ws as i32);
+        for win in &list {
+            if visuals.contains_key(&win.token) {
+                continue;
+            }
+            let icon = team_icons
+                .entry(win.team)
+                .or_insert_with(|| {
+                    bridge::load_team_icon_bgra(win.team, 24)
+                        .and_then(|bytes| bgra_to_render_image(24, 24, bytes))
+                })
+                .clone();
+
+            // Capture live window preview for active workspace windows immediately
+            // (and kept buffers for other workspaces when available).
+            let (preview, pw, ph) = if let Some(cap) =
+                bridge::capture_window_preview(win.token, 840, 560)
+            {
+                let w = cap.width as f32;
+                let h = cap.height as f32;
+                (bgra_to_render_image(cap.width, cap.height, cap.bgra), w, h)
+            } else {
+                (None, win.frame.w.max(240.0), win.frame.h.max(160.0))
+            };
+
+            visuals.insert(
+                win.token,
+                WindowVisual {
+                    info: win.clone(),
+                    preview,
+                    preview_w: pw,
+                    preview_h: ph,
+                    icon,
+                },
+            );
+        }
+        windows_by_ws.push(list);
+    }
+
+    InitialSnapshot {
+        metrics,
+        workspace_count,
+        active_workspace,
+        windows_by_ws,
+        visuals,
+    }
+}
+
+struct MissionControlView {
+    palette: Palette,
+    catalog: Catalog,
+    metrics: DesktopMetrics,
+    workspace_count: usize,
+    active_workspace: usize,
+    windows_by_ws: Vec<Vec<NativeWindowInfo>>,
+    visuals: HashMap<i32, WindowVisual>,
+    slots: Vec<ExposeSlot>,
+    strip_layout: WorkspaceStripLayout,
+    selected_idx: Option<usize>,
+    hovered_token: Option<i32>,
+    hovered_ws: Option<usize>,
+    drag: Option<DragState>,
+    timeline: MissionTimeline,
+    pose: TimelinePose,
+    last_frame_at: Instant,
+    focus_handle: FocusHandle,
+    reduce_motion: bool,
+    keep_open: bool,
+    dismiss_dispatched: bool,
+}
+
+impl Drop for MissionControlView {
+    fn drop(&mut self) {
+        bridge::keep_window_previews(false);
+    }
+}
+
+struct MissionControlConfig {
+    force_dark: Option<bool>,
+    reduce_motion: bool,
+    keep_open: bool,
+    initial_workspace: Option<usize>,
+}
+
+impl MissionControlView {
+    fn new(
+        snapshot: InitialSnapshot,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        config: MissionControlConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let palette = Palette::from_theme(&theme, snapshot.metrics.desktop_bg_rgb, config.force_dark);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let mut timeline = MissionTimeline::new(WORKSPACE_STRIP_HEIGHT, config.reduce_motion);
+        let pose = timeline.advance(0.0);
+
+        let active_workspace = config
+            .initial_workspace
+            .filter(|&w| w < snapshot.workspace_count)
+            .unwrap_or(snapshot.active_workspace);
+
+        let mut view = Self {
+            palette,
+            catalog,
+            metrics: snapshot.metrics,
+            workspace_count: snapshot.workspace_count,
+            active_workspace,
+            windows_by_ws: snapshot.windows_by_ws,
+            visuals: snapshot.visuals,
+            slots: Vec::new(),
+            strip_layout: WorkspaceStripLayout {
+                strip_rect: Rect::new(0.0, 0.0, snapshot.metrics.screen.w, WORKSPACE_STRIP_HEIGHT),
+                tiles: Vec::new(),
+                add_button_rect: None,
+            },
+            selected_idx: None,
+            hovered_token: None,
+            hovered_ws: None,
+            drag: None,
+            timeline,
+            pose,
+            last_frame_at: Instant::now(),
+            focus_handle,
+            reduce_motion: config.reduce_motion,
+            keep_open: config.keep_open,
+            dismiss_dispatched: false,
+        };
+        view.recompute_layouts();
+        if !view.slots.is_empty() {
+            // Pre-select the active window if present, else first window.
+            let active_pos = view.slots.iter().position(|s| {
+                view.visuals
+                    .get(&s.token)
+                    .is_some_and(|v| v.info.is_active)
+            });
+            view.selected_idx = active_pos.or(Some(0));
+        }
+        view
+    }
+
+    fn recompute_layouts(&mut self) {
+        let sw = self.metrics.screen.w;
+        let sh = self.metrics.screen.h;
+
+        let mini_lists: Vec<Vec<(Rect, bool)>> = self
+            .windows_by_ws
+            .iter()
+            .map(|list| list.iter().map(|w| (w.frame, w.is_active)).collect())
+            .collect();
+        self.strip_layout = compute_workspace_strip(
+            sw,
+            sh,
+            self.workspace_count,
+            self.active_workspace,
+            &mini_lists,
+        );
+
+        let viewport = Rect::new(
+            0.0,
+            WORKSPACE_STRIP_HEIGHT,
+            sw,
+            (sh - WORKSPACE_STRIP_HEIGHT - 36.0).max(200.0),
+        );
+        let ws_windows = self
+            .windows_by_ws
+            .get(self.active_workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let inputs: Vec<WindowCardInput> = ws_windows
+            .iter()
+            .map(|w| {
+                let (pw, ph) = self
+                    .visuals
+                    .get(&w.token)
+                    .map(|v| (v.preview_w, v.preview_h))
+                    .unwrap_or((w.frame.w.max(240.0), w.frame.h.max(160.0)));
+                WindowCardInput {
+                    token: w.token,
+                    desktop_rect: w.frame,
+                    preview_w: pw,
+                    preview_h: ph,
+                }
+            })
+            .collect();
+
+        self.slots = solve_expose_layout(&inputs, viewport, ExposeConfig::default());
+        if let Some(sel) = self.selected_idx
+            && sel >= self.slots.len()
+        {
+            self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
+        }
+    }
+
+    fn begin_exit(&mut self, focus_token: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keep_open && focus_token.is_none() {
+            // Allow Esc to close even in --keep-open mode.
+        }
+        self.drag = None;
+        self.timeline.start_exit(focus_token);
+        self.last_frame_at = Instant::now();
+        if self.reduce_motion {
+            self.pose = self.timeline.advance(0.0);
+            self.finish_dismiss_if_ready(cx);
+        } else {
+            window.request_animation_frame();
+        }
+        cx.notify();
+    }
+
+    fn finish_dismiss_if_ready(&mut self, cx: &mut Context<Self>) {
+        if self.dismiss_dispatched {
+            return;
+        }
+        if let TimelinePhase::Dismissed { focus_token } = self.pose.phase {
+            self.dismiss_dispatched = true;
+            if let Some(tok) = focus_token {
+                bridge::focus_window(tok, self.active_workspace);
+            }
+            cx.quit();
+        }
+    }
+
+    fn switch_workspace(&mut self, ws: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ws >= self.workspace_count || ws == self.active_workspace {
+            return;
+        }
+        self.active_workspace = ws;
+        bridge::activate_workspace(ws);
+        // Capture any newly available live previews for this workspace.
+        if let Some(list) = self.windows_by_ws.get(ws) {
+            for win in list {
+                let needs_preview = self
+                    .visuals
+                    .get(&win.token)
+                    .is_none_or(|v| v.preview.is_none());
+                if needs_preview
+                    && let Some(cap) = bridge::capture_window_preview(win.token, 840, 560)
+                    && let Some(entry) = self.visuals.get_mut(&win.token)
+                {
+                    entry.preview_w = cap.width as f32;
+                    entry.preview_h = cap.height as f32;
+                    entry.preview = bgra_to_render_image(cap.width, cap.height, cap.bgra);
+                }
+            }
+        }
+        self.recompute_layouts();
+        self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
+        // Play a crisp enter animation for the newly selected workspace's cards.
+        self.timeline = MissionTimeline::new(WORKSPACE_STRIP_HEIGHT, self.reduce_motion);
+        self.last_frame_at = Instant::now();
+        self.pose = self.timeline.advance(0.0);
+        if self.timeline.is_animating() {
+            window.request_animation_frame();
+        }
+        cx.notify();
+    }
+
+    fn add_workspace(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        if self.workspace_count >= MAX_WORKSPACES {
+            return None;
+        }
+        let new_count = self.workspace_count + 1;
+        bridge::set_workspace_count(new_count);
+        self.workspace_count = new_count;
+        self.windows_by_ws.push(Vec::new());
+        self.recompute_layouts();
+        cx.notify();
+        Some(new_count - 1)
+    }
+
+    fn remove_empty_workspace(&mut self, ws: usize, cx: &mut Context<Self>) {
+        if self.workspace_count <= 1 || ws >= self.workspace_count {
+            return;
+        }
+        if !self.windows_by_ws[ws].is_empty() {
+            return;
+        }
+        // Shift windows on workspaces > ws down by one so removing an interior empty
+        // workspace preserves every window's relative space.
+        for (src_ws, list) in self
+            .windows_by_ws
+            .iter()
+            .enumerate()
+            .take(self.workspace_count)
+            .skip(ws + 1)
+        {
+            for win in list {
+                bridge::move_window_to_workspace(win.token, src_ws - 1);
+            }
+        }
+        self.windows_by_ws.remove(ws);
+        self.workspace_count -= 1;
+        bridge::set_workspace_count(self.workspace_count);
+        if self.active_workspace >= self.workspace_count {
+            self.active_workspace = self.workspace_count - 1;
+            bridge::activate_workspace(self.active_workspace);
+        } else if ws < self.active_workspace {
+            self.active_workspace -= 1;
+            bridge::activate_workspace(self.active_workspace);
+        }
+        self.recompute_layouts();
+        cx.notify();
+    }
+
+    fn move_window_card(&mut self, token: i32, target_ws: usize, cx: &mut Context<Self>) {
+        if target_ws >= self.workspace_count {
+            return;
+        }
+        if target_ws == self.active_workspace {
+            return;
+        }
+        bridge::move_window_to_workspace(token, target_ws);
+
+        // Update local state immediately so both strip thumbnails and grid refresh live.
+        let mut extracted: Option<NativeWindowInfo> = None;
+        for list in &mut self.windows_by_ws {
+            if let Some(pos) = list.iter().position(|w| w.token == token) {
+                extracted = Some(list.remove(pos));
+                break;
+            }
+        }
+        if let Some(mut win) = extracted {
+            win.workspaces = 1u32 << (target_ws as u32);
+            self.windows_by_ws[target_ws].push(win);
+            if let Some(vis) = self.visuals.get_mut(&token) {
+                vis.info.workspaces = 1u32 << (target_ws as u32);
+            }
+        }
+        self.recompute_layouts();
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" | "f3" => {
+                self.begin_exit(None, window, cx);
+            }
+            "enter" | "space" => {
+                let tok = self
+                    .selected_idx
+                    .and_then(|i| self.slots.get(i))
+                    .map(|s| s.token);
+                self.begin_exit(tok, window, cx);
+            }
+            "left" => {
+                self.selected_idx =
+                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Left);
+                cx.notify();
+            }
+            "right" => {
+                self.selected_idx =
+                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Right);
+                cx.notify();
+            }
+            "up" => {
+                self.selected_idx =
+                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Up);
+                cx.notify();
+            }
+            "down" => {
+                self.selected_idx =
+                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Down);
+                cx.notify();
+            }
+            "tab" => {
+                let dir = if event.keystroke.modifiers.shift {
+                    NavDirection::Prev
+                } else {
+                    NavDirection::Next
+                };
+                self.selected_idx = navigate_slots(&self.slots, self.selected_idx, dir);
+                cx.notify();
+            }
+            k if k.len() == 1 => {
+                if let Some(d) = k.chars().next().and_then(|c| c.to_digit(10))
+                    && d >= 1
+                {
+                    let ws = (d - 1) as usize;
+                    if ws < self.workspace_count {
+                        self.switch_workspace(ws, window, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        let mx: f32 = event.position.x.into();
+        let my: f32 = event.position.y.into();
+        drag.cur_x = mx;
+        drag.cur_y = my;
+        if !drag.active {
+            let dx = mx - drag.start_x;
+            let dy = my - drag.start_y;
+            if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
+                drag.active = true;
+            }
+        }
+        if drag.active {
+            drag.drop_target = hit_test_strip_drop(&self.strip_layout, mx, my);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if drag.active {
+            match drag.drop_target {
+                Some(StripDropTarget::Workspace(ws)) => {
+                    self.move_window_card(drag.token, ws, cx);
+                }
+                Some(StripDropTarget::CreateWorkspace) => {
+                    if let Some(new_ws) = self.add_workspace(cx) {
+                        self.move_window_card(drag.token, new_ws, cx);
+                    }
+                }
+                None => {
+                    cx.notify();
+                }
+            }
+        } else {
+            // Simple click on window card -> focus window with smooth exit morph!
+            self.begin_exit(Some(drag.token), window, cx);
+        }
+    }
+
+    fn render_workspace_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let strip_h = WORKSPACE_STRIP_HEIGHT;
+        let active_drop = self.drag.as_ref().and_then(|d| d.drop_target);
+        let is_dragging = self.drag.as_ref().is_some_and(|d| d.active);
+
+        let mut bar = div()
+            .id("mc-workspace-strip")
+            .absolute()
+            .left(px(0.0))
+            .top(px(self.pose.strip_offset_y))
+            .w(px(self.metrics.screen.w))
+            .h(px(strip_h))
+            .bg(rgb(p.strip_bg))
+            .border_b_1()
+            .border_color(rgb(p.strip_border))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for tile in &self.strip_layout.tiles {
+            let ws_idx = tile.index;
+            let is_drop = active_drop == Some(StripDropTarget::Workspace(ws_idx));
+            let is_hovered = self.hovered_ws == Some(ws_idx);
+            let target_scale: f32 = if is_drop {
+                1.07
+            } else if is_hovered {
+                1.04
+            } else {
+                1.0
+            };
+
+            let border_color = if is_drop || tile.is_active {
+                HAIKU_GOLD_HEX
+            } else if is_hovered {
+                if p.is_dark { 0x8A8A8A } else { 0x666666 }
+            } else {
+                if p.is_dark { 0x555555 } else { 0x888888 }
+            };
+            let border_w = if is_drop || tile.is_active { 2.5 } else { 1.0 };
+
+            let mut thumb = div()
+                .relative()
+                .w(px(tile.rect.w))
+                .h(px(tile.rect.h))
+                .bg(rgb(self.metrics.desktop_bg_rgb))
+                .rounded(px(2.0))
+                .border(px(border_w))
+                .border_color(rgb(border_color))
+                .overflow_hidden();
+
+            // Miniature window rectangles inside each workspace 16:9 thumbnail
+            // (drawn back-to-front so the active frontmost window sits on top).
+            for mw in tile.mini_windows.iter().rev() {
+                let inset_x = mw.rect.x.clamp(3.0, (tile.rect.w - 11.0).max(3.0));
+                let inset_y = mw.rect.y.clamp(3.0, (tile.rect.h - 9.0).max(3.0));
+                let inset_w = mw.rect.w.min((tile.rect.w - inset_x - 3.0).max(6.0));
+                let inset_h = mw.rect.h.min((tile.rect.h - inset_y - 3.0).max(5.0));
+                let tab_w = (inset_w * 0.42).clamp(6.0, 26.0);
+                let mini_bg = if p.is_dark { 0x2F2F2F } else { 0xF5F5F5 };
+                let mini_border = if p.is_dark { 0x5E5E5E } else { 0x555555 };
+                thumb = thumb.child(
+                    div()
+                        .absolute()
+                        .left(px(inset_x))
+                        .top(px(inset_y))
+                        .w(px(inset_w))
+                        .h(px(inset_h))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w(px(tab_w))
+                                .h(px(3.0))
+                                .bg(rgb(if mw.is_active { HAIKU_GOLD_HEX } else { 0xD8B43C })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .bg(rgb(mini_bg))
+                                .border_1()
+                                .border_color(rgb(mini_border)),
+                        ),
+                );
+            }
+
+            // Drop-target golden tint overlay during window drag
+            if is_drop {
+                thumb = thumb.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(rgb_alpha(HAIKU_GOLD_HEX, 0.24))),
+                );
+            }
+
+            // Hover close button for empty workspaces (when > 1 workspace exists)
+            if tile.can_remove && is_hovered && !is_dragging {
+                let close_ws = ws_idx;
+                thumb = thumb.child(
+                    div()
+                        .id(("mc-ws-close", ws_idx))
+                        .cursor_pointer()
+                        .absolute()
+                        .right(px(3.0))
+                        .top(px(3.0))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x181818D8))
+                        .border_1()
+                        .border_color(rgb(0x909090))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_empty_workspace(close_ws, cx);
+                            }),
+                        )
+                        .child(
+                            img(mc_icon_image(McIcon::Close, 10, 0xFFFFFF))
+                                .w(px(10.0))
+                                .h(px(10.0)),
+                        ),
+                );
+            }
+
+            let label = self.catalog.workspace_label(ws_idx + 1);
+            let tile_x = tile.rect.x;
+            let tile_y = tile.rect.y;
+            let tile_w = tile.rect.w;
+            let tile_h = tile.rect.h;
+            let text_col = if tile.is_active || is_drop {
+                p.strip_text
+            } else {
+                p.strip_subtext
+            };
+
+            let spring = SpringAnimation::new(SpringConfig::new(380.0, 26.0, 1.0))
+                .to(target_scale)
+                .with_epsilon(0.002);
+
+            let slot_node = div()
+                .id(("mc-ws-tile", ws_idx))
+                .cursor_pointer()
+                .absolute()
+                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if *hovering {
+                        this.hovered_ws = Some(ws_idx);
+                    } else if this.hovered_ws == Some(ws_idx) {
+                        this.hovered_ws = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.switch_workspace(ws_idx, window, cx);
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(5.0))
+                .child(thumb)
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(text_col))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(label)),
+                )
+                .with_spring(("mc-ws-spring", ws_idx), spring, move |el, scale| {
+                    let lift = (scale - 1.0) * 32.0;
+                    el.left(px(tile_x - (scale - 1.0) * tile_w * 0.5))
+                        .top(px(tile_y - lift))
+                        .w(px(tile_w * scale))
+                        .h(px((tile_h + 20.0) * scale))
+                });
+
+            bar = bar.child(slot_node);
+        }
+
+        // Beveled `+` add-workspace button
+        if let Some(add_rect) = self.strip_layout.add_button_rect {
+            let is_drop = active_drop == Some(StripDropTarget::CreateWorkspace);
+            bar = bar.child(
+                div()
+                    .id("mc-ws-add")
+                    .cursor_pointer()
+                    .absolute()
+                    .left(px(add_rect.x))
+                    .top(px(add_rect.y))
+                    .w(px(add_rect.w))
+                    .h(px(add_rect.h))
+                    .rounded(px(3.0))
+                    .bg(rgb(if is_drop { HAIKU_GOLD_HEX } else { p.btn_bg }))
+                    .hover(|s| s.bg(rgb(p.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(if is_drop { HAIKU_GOLD_HEX } else { p.btn_border }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.add_workspace(cx);
+                        }),
+                    )
+                    .child(
+                        img(mc_icon_image(
+                            McIcon::Plus,
+                            14,
+                            if is_drop { 0x111111 } else { p.strip_text },
+                        ))
+                        .w(px(14.0))
+                        .h(px(14.0)),
+                    ),
+            );
+        }
+
+        bar
+    }
+
+    fn render_window_cards(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let p = &self.palette;
+        let dragging_token = self
+            .drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.token);
+
+        let mut elements = Vec::with_capacity(self.slots.len());
+        for (idx, slot) in self.slots.iter().enumerate() {
+            let token = slot.token;
+            let Some(vis) = self.visuals.get(&token) else {
+                continue;
+            };
+            let is_selected = self.selected_idx == Some(idx);
+            let is_hovered = self.hovered_token == Some(token);
+            let is_highlighted = is_hovered || is_selected;
+            let is_dragged_source = dragging_token == Some(token);
+
+            // Keyframe-eased rect morph between desktop frame and Exposé slot!
+            let base_rect = interpolate_rect(slot.desktop_rect, slot.slot_rect, self.pose.morph_t);
+
+            // GPUI analytical SpringAnimation for hover / keyboard-focus lift!
+            let hover_target: f32 = if is_dragged_source {
+                0.94
+            } else if is_hovered {
+                1.028
+            } else if is_selected {
+                1.016
+            } else {
+                1.0
+            };
+            let spring = SpringAnimation::new(SpringConfig::new(420.0, 28.0, 1.0))
+                .to(hover_target)
+                .with_epsilon(0.0015);
+
+            let title = if vis.info.title.trim().is_empty() {
+                if vis.info.app_name.trim().is_empty() {
+                    self.catalog.tr("Untitled Window").to_string()
+                } else {
+                    vis.info.app_name.clone()
+                }
+            } else {
+                vis.info.title.clone()
+            };
+
+            let title_for_drag = title.clone();
+            let preview_for_drag = vis.preview.clone();
+            let pw_for_drag = vis.preview_w;
+            let ph_for_drag = vis.preview_h;
+
+            let card_body: gpui::AnyElement = if let Some(preview_img) = vis.preview.clone() {
+                div()
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .rounded(px(3.0))
+                    .border(px(if is_highlighted { 2.5 } else { 0.0 }))
+                    .border_color(if is_highlighted {
+                        rgba(rgb_alpha(HAIKU_GOLD_HEX, 1.0))
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Render(preview_img))
+                            .w_full()
+                            .h_full(),
+                    )
+                    .into_any_element()
+            } else {
+                let mut fallback = div()
+                    .w_full()
+                    .h_full()
+                    .rounded(px(3.0))
+                    .bg(rgb(p.card_fallback_bg))
+                    .border(px(if is_highlighted { 2.5 } else { 1.0 }))
+                    .border_color(rgb(if is_highlighted {
+                        HAIKU_GOLD_HEX
+                    } else {
+                        p.card_fallback_border
+                    }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0));
+                if let Some(ic) = vis.icon.clone() {
+                    fallback = fallback.child(
+                        img(ImageSource::Render(ic))
+                            .w(px(32.0))
+                            .h(px(32.0)),
+                    );
+                }
+                if vis.info.is_minimized {
+                    fallback = fallback.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(p.pill_bg))
+                            .border_1()
+                            .border_color(rgb(p.pill_border))
+                            .text_size(px(11.0))
+                            .text_color(rgb(p.pill_text))
+                            .child(SharedString::from(self.catalog.tr("Minimized").to_string())),
+                    );
+                }
+                fallback.into_any_element()
+            };
+
+            // Centered beveled title pill below each live window card
+            let mut pill = div()
+                .mt(px(8.0 + self.pose.pill_offset_y))
+                .max_w(px((base_rect.w + 48.0).clamp(160.0, 420.0)))
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(px(3.0))
+                .bg(rgba(rgb_alpha(p.pill_bg, self.pose.pill_alpha * 0.96)))
+                .border_1()
+                .border_color(rgba(rgb_alpha(
+                    if is_highlighted {
+                        HAIKU_GOLD_HEX
+                    } else {
+                        p.pill_border
+                    },
+                    self.pose.pill_alpha,
+                )))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0));
+
+            if let Some(ic) = vis.icon.clone() {
+                pill = pill.child(
+                    img(ImageSource::Render(ic))
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .flex_shrink_0(),
+                );
+            }
+            pill = pill.child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.0))
+                    .text_color(rgba(rgb_alpha(p.pill_text, self.pose.pill_alpha)))
+                    .child(SharedString::from(title)),
+            );
+
+            let card = div()
+                .id(("mc-win-card", token as usize))
+                .cursor_pointer()
+                .absolute()
+                .opacity(if is_dragged_source { 0.35 } else { 1.0 })
+                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if *hovering {
+                        this.hovered_token = Some(token);
+                        this.selected_idx = Some(idx);
+                    } else if this.hovered_token == Some(token) {
+                        this.hovered_token = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let sx: f32 = ev.position.x.into();
+                        let sy: f32 = ev.position.y.into();
+                        this.selected_idx = Some(idx);
+                        this.drag = Some(DragState {
+                            token,
+                            title: title_for_drag.clone(),
+                            preview: preview_for_drag.clone(),
+                            preview_w: pw_for_drag,
+                            preview_h: ph_for_drag,
+                            start_x: sx,
+                            start_y: sy,
+                            cur_x: sx,
+                            cur_y: sy,
+                            active: false,
+                            drop_target: None,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().w_full().flex_1().child(card_body))
+                .child(pill)
+                .with_spring(("mc-card-spring", token as usize), spring, move |el, scale| {
+                    let w = base_rect.w * scale;
+                    let h = base_rect.h * scale;
+                    let x = base_rect.x - (w - base_rect.w) * 0.5;
+                    let y = base_rect.y - (h - base_rect.h) * 0.5;
+                    el.left(px(x)).top(px(y)).w(px(w)).h(px(h + 36.0))
+                })
+                .into_any_element();
+
+            elements.push(card);
+        }
+        elements
+    }
+
+    fn render_empty_state(&self) -> impl IntoElement {
+        let p = &self.palette;
+        let alpha = self.pose.pill_alpha;
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(WORKSPACE_STRIP_HEIGHT))
+            .w(px(self.metrics.screen.w))
+            .h(px((self.metrics.screen.h - WORKSPACE_STRIP_HEIGHT).max(200.0)))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .opacity(alpha)
+            .child(
+                div()
+                    .px(px(28.0))
+                    .py(px(22.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(rgb_alpha(p.pill_bg, 0.92)))
+                    .border_1()
+                    .border_color(rgb(p.pill_border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        img(mc_icon_image(McIcon::DesktopGrid, 32, p.pill_text))
+                            .w(px(32.0))
+                            .h(px(32.0)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(rgb(p.pill_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("No open windows").to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(p.strip_subtext))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Open an application or switch workspaces above.")
+                                    .to_string(),
+                            )),
+                    ),
+            )
+    }
+
+    fn render_drag_ghost(&self) -> Option<gpui::AnyElement> {
+        let drag = self.drag.as_ref().filter(|d| d.active)?;
+        let aspect = (drag.preview_w / drag.preview_h.max(1.0)).clamp(0.5, 2.5);
+        // Shrink smoothly when hovering over the workspace strip!
+        let ghost_w = if drag.drop_target.is_some() {
+            136.0
+        } else {
+            210.0
+        };
+        let ghost_h = (ghost_w / aspect).clamp(76.0, 150.0);
+
+        let inner: gpui::AnyElement = if let Some(preview_img) = drag.preview.clone() {
+            img(ImageSource::Render(preview_img))
+                .w_full()
+                .h_full()
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h_full()
+                .bg(rgb(self.palette.card_fallback_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(8.0))
+                .text_size(px(11.5))
+                .text_color(rgb(self.palette.pill_text))
+                .child(SharedString::from(drag.title.clone()))
+                .into_any_element()
+        };
+
+        Some(
+            div()
+                .absolute()
+                .left(px(drag.cur_x - ghost_w * 0.5))
+                .top(px(drag.cur_y - ghost_h * 0.5))
+                .w(px(ghost_w))
+                .h(px(ghost_h))
+                .rounded(px(4.0))
+                .border_2()
+                .border_color(rgb(HAIKU_GOLD_HEX))
+                .overflow_hidden()
+                .opacity(0.92)
+                .child(inner)
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for MissionControlView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Advance keyframe enter/exit morph timeline on every animation frame.
+        if self.timeline.is_animating() {
+            let now = Instant::now();
+            let dt = now.duration_since(self.last_frame_at).as_secs_f32();
+            self.last_frame_at = now;
+            self.pose = self.timeline.advance(dt);
+            if self.timeline.is_animating() {
+                window.request_animation_frame();
+            } else {
+                self.finish_dismiss_if_ready(cx);
+            }
+        }
+
+        let p = &self.palette;
+        let is_dragging = self.drag.as_ref().is_some_and(|d| d.active);
+        let hint_text = if is_dragging {
+            self.catalog.tr("Drop on a workspace to move")
+        } else {
+            self.catalog.tr("Click a window to switch · Esc to close")
+        };
+
+        let mut root = div()
+            .id("mc-root")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(p.backdrop_base))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // Clicking the empty desktop backdrop smoothly dismisses Mission Control.
+                    if this.drag.is_none() {
+                        this.begin_exit(None, window, cx);
+                    }
+                }),
+            )
+            // Animated darkening vignette over desktop color (richer RenkuOS steel-blue in Light Mode)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(hsla(
+                        0.0,
+                        0.0,
+                        0.0,
+                        if p.is_dark {
+                            self.pose.vignette_alpha
+                        } else {
+                            self.pose.vignette_alpha * 0.52
+                        },
+                    )),
+            );
+
+        if self.slots.is_empty() {
+            root = root.child(self.render_empty_state());
+        } else {
+            for card in self.render_window_cards(cx) {
+                root = root.child(card);
+            }
+        }
+
+        // Top workspace strip (slides down smoothly from top edge)
+        root = root.child(self.render_workspace_strip(cx));
+
+        // Subtle bottom navigation/drag hint pill
+        root = root.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(10.0))
+                .w(px(self.metrics.screen.w))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(self.pose.pill_alpha * 0.88)
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(4.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(rgb_alpha(p.hint_bg, 0.72)))
+                        .text_size(px(11.5))
+                        .text_color(rgb(p.hint_text))
+                        .child(SharedString::from(hint_text.to_string())),
+                ),
+        );
+
+        // Floating dragged window preview ghost on top of everything
+        if let Some(ghost) = self.render_drag_ghost() {
+            root = root.child(ghost);
+        }
+
+        root
+    }
+}
+
+fn run_snap_cli(zone_arg: &str) -> i32 {
+    let Some(cmd) = SnapCommand::parse(zone_arg) else {
+        eprintln!(
+            "Unknown snap zone '{zone_arg}'. Valid: left, right, top-left, top-right, bottom-left, bottom-right, maximize, center"
+        );
+        return 2;
+    };
+    let metrics = bridge::query_desktop_metrics();
+    let work = usable_work_area(metrics.screen, metrics.deskbar);
+    let target = compute_snap_rect(cmd, work);
+    match bridge::snap_active_window(target) {
+        Ok(()) => 0,
+        Err(rc) => {
+            eprintln!("Snap failed (code {rc}); ensure an active resizable window exists and RenkuOS app_server supports AS_SNAP_WINDOW_BY_TOKEN.");
+            1
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--install-shortcuts") {
+        match shortcuts::install_shortcuts() {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--snap") {
+        let zone = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        std::process::exit(run_snap_cli(zone));
+    }
+
+    let keep_open = args.iter().any(|a| a == "--keep-open");
+    let reduce_motion = args.iter().any(|a| a == "--reduce-motion");
+    let locale_override = args
+        .iter()
+        .position(|a| a == "--locale")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let force_dark = args
+        .iter()
+        .position(|a| a == "--appearance")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| match v.to_ascii_lowercase().as_str() {
+            "dark" => Some(true),
+            "light" => Some(false),
+            _ => None,
+        });
+
+    let initial_workspace = args
+        .iter()
+        .position(|a| a == "--workspace")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n - 1);
+
+    let (action, _guard) = toggle_acquire(pid_file_path());
+    if action == ToggleAction::ClosedExisting {
+        return;
+    }
+
+    let platform = gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-MissionControl")
+        .expect("failed to initialize RenkuPlatform");
+    let app = Application::with_platform(platform);
+    app.run(move |cx: &mut App| {
+        let theme = HaikuTheme::from_system();
+        let catalog = match &locale_override {
+            Some(loc) => Catalog::for_locale(loc),
+            None => Catalog::from_system_locale(),
+        };
+
+        // Capture live window previews BEFORE our fullscreen overlay opens!
+        let snapshot = capture_initial_snapshot();
+        let screen = snapshot.metrics.screen;
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(screen.w), px(screen.h)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            ..Default::default()
+        };
+
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                MissionControlView::new(
+                    snapshot,
+                    theme,
+                    catalog,
+                    MissionControlConfig {
+                        force_dark,
+                        reduce_motion,
+                        keep_open,
+                        initial_workspace,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        })
+        .detach();
+    });
+}
