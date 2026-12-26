@@ -254,6 +254,88 @@ struct McWindowInfo {
 	char app_name[128];
 };
 
+static bool
+find_visible_deskbar_window(int32 workspace, int32* outToken, BRect* outFrame)
+{
+	if (be_roster == nullptr)
+		return false;
+	int32* tokens = nullptr;
+	int32 count = 0;
+	if (BPrivate::get_window_order(workspace, &tokens, &count) != B_OK
+		|| tokens == nullptr || count <= 0) {
+		free(tokens);
+		return false;
+	}
+
+	int32 bestToken = -1;
+	BRect bestFrame;
+	float bestArea = -1.0f;
+
+	for (int32 i = 0; i < count; i++) {
+		client_window_info* info = get_window_info(tokens[i]);
+		if (info == nullptr)
+			continue;
+		if (info->show_hide_level != 0 || info->is_mini) {
+			free(info);
+			continue;
+		}
+		app_info ai;
+		if (be_roster->GetRunningAppInfo(info->team, &ai) == B_OK
+			&& (std::strcmp(ai.signature, "application/x-vnd.Be-TSKB") == 0
+				|| std::strcmp(ai.signature, "application/x-vnd.RenkuOS-Deskbar") == 0)) {
+			float b = info->border_size > 0.0f ? info->border_size : 0.0f;
+			float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
+			float fx = static_cast<float>(info->window_left) - b;
+			float fy = static_cast<float>(info->window_top) - b - t;
+			float fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
+			float fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
+			float area = fw * fh;
+			if (fw > 0.0f && fh > 0.0f && area > bestArea) {
+				bestArea = area;
+				bestToken = info->server_token;
+				bestFrame.Set(fx, fy, fx + fw - 1.0f, fy + fh - 1.0f);
+			}
+		}
+		free(info);
+	}
+	free(tokens);
+
+	if (bestToken < 0)
+		return false;
+	if (outToken != nullptr)
+		*outToken = bestToken;
+	if (outFrame != nullptr)
+		*outFrame = bestFrame;
+	return true;
+}
+
+static bool
+query_deskbar_frame_bounded(BRect* outFrame)
+{
+	if (outFrame == nullptr)
+		return false;
+
+	// Use a bounded 250ms IPC timeout rather than BDeskbar::Frame()'s
+	// B_INFINITE_TIMEOUT so a slow, starting, or unresponsive Deskbar can
+	// never deadlock Mission Control startup.
+	BMessenger deskbar("application/x-vnd.Be-TSKB");
+	if (deskbar.IsValid()) {
+		BMessage request(B_GET_PROPERTY);
+		request.AddSpecifier("Frame");
+		request.AddSpecifier("Window", static_cast<int32>(0));
+		BMessage reply;
+		BRect df;
+		if (deskbar.SendMessage(&request, &reply, 250000, 250000) == B_OK
+			&& reply.FindRect("result", &df) == B_OK
+			&& df.IsValid() && df.Width() > 0.0f && df.Height() > 0.0f) {
+			*outFrame = df;
+			return true;
+		}
+	}
+
+	return find_visible_deskbar_window(current_workspace(), nullptr, outFrame);
+}
+
 int32_t
 renku_mc_query_desktop_metrics(McDesktopMetrics* out)
 {
@@ -271,9 +353,9 @@ renku_mc_query_desktop_metrics(McDesktopMetrics* out)
 	out->desktop_bg_g = bg.green;
 	out->desktop_bg_b = bg.blue;
 
-	BDeskbar deskbar;
-	BRect df = deskbar.Frame();
-	if (df.IsValid() && df.Width() > 0.0f && df.Height() > 0.0f) {
+	BRect df;
+	if (query_deskbar_frame_bounded(&df)
+		&& df.IsValid() && df.Width() > 0.0f && df.Height() > 0.0f) {
 		out->has_deskbar = 1;
 		out->deskbar_x = df.left;
 		out->deskbar_y = df.top;
@@ -327,6 +409,8 @@ renku_mc_set_workspace_layout(int32_t cols, int32_t rows)
 int32_t
 renku_mc_keep_previews(uint8_t keep)
 {
+	if (be_app == nullptr)
+		return 0;
 	return BPrivate::keep_window_previews(keep != 0) == B_OK ? 0 : -1;
 }
 
@@ -740,9 +824,23 @@ renku_mc_poll_dismiss(void)
 }
 
 int32_t
+renku_mc_is_team_mission_control(int32_t team)
+{
+	if (team <= 10 || be_roster == nullptr)
+		return 0;
+	app_info info;
+	if (be_roster->GetRunningAppInfo(static_cast<team_id>(team), &info) != B_OK)
+		return 0;
+	return std::strcmp(info.signature, "application/x-vnd.RenkuOS-MissionControl") == 0 ? 1 : 0;
+}
+
+int32_t
 renku_mc_send_dismiss_to_running(void)
 {
-	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+	// Do NOT construct a temporary ScopedBApp here: if dismissal fails and
+	// main() falls through to RenkuPlatform::new(), Haiku forbids creating a
+	// second BApplication in the same process. be_roster + fire-and-forget
+	// BMessenger::SendMessage work without a BApplication.
 	if (be_roster == nullptr)
 		return 0;
 
@@ -921,46 +1019,48 @@ renku_mc_capture_special_window(int32_t kind, int32_t max_w, int32_t max_h,
 		return -1;
 	}
 	int32 ws = current_workspace();
-	int32* tokens = nullptr;
-	int32 count = 0;
-	if (BPrivate::get_window_order(ws, &tokens, &count) != B_OK
-		|| tokens == nullptr || count <= 0) {
-		free(tokens);
-		return -2;
-	}
-
 	int32 foundToken = -1;
 	float fx = 0.0f, fy = 0.0f, fw = 0.0f, fh = 0.0f;
-	for (int32 i = 0; i < count; i++) {
-		client_window_info* info = get_window_info(tokens[i]);
-		if (info == nullptr)
-			continue;
-		bool match = false;
-		if (kind == 0) {
+
+	if (kind == 1) {
+		BRect df;
+		if (!find_visible_deskbar_window(ws, &foundToken, &df))
+			return -3;
+		fx = df.left;
+		fy = df.top;
+		fw = df.Width() + 1.0f;
+		fh = df.Height() + 1.0f;
+	} else {
+		int32* tokens = nullptr;
+		int32 count = 0;
+		if (BPrivate::get_window_order(ws, &tokens, &count) != B_OK
+			|| tokens == nullptr || count <= 0) {
+			free(tokens);
+			return -2;
+		}
+		for (int32 i = 0; i < count; i++) {
+			client_window_info* info = get_window_info(tokens[i]);
+			if (info == nullptr)
+				continue;
 			// Tracker Desktop wallpaper window
-			match = (info->tab_height <= 0.0f && info->border_size <= 0.0f
+			bool match = (info->show_hide_level == 0
+				&& info->tab_height <= 0.0f && info->border_size <= 0.0f
 				&& std::strcmp(info->name, "Desktop") == 0);
-		} else if (kind == 1 && be_roster != nullptr) {
-			app_info ai;
-			if (be_roster->GetRunningAppInfo(info->team, &ai) == B_OK) {
-				match = (std::strcmp(ai.signature, "application/x-vnd.Be-TSKB") == 0
-					|| std::strcmp(ai.signature, "application/x-vnd.RenkuOS-Deskbar") == 0);
+			if (match) {
+				foundToken = info->server_token;
+				float b = info->border_size > 0.0f ? info->border_size : 0.0f;
+				float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
+				fx = static_cast<float>(info->window_left) - b;
+				fy = static_cast<float>(info->window_top) - b - t;
+				fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
+				fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
+				free(info);
+				break;
 			}
-		}
-		if (match) {
-			foundToken = info->server_token;
-			float b = info->border_size > 0.0f ? info->border_size : 0.0f;
-			float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
-			fx = static_cast<float>(info->window_left) - b;
-			fy = static_cast<float>(info->window_top) - b - t;
-			fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
-			fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
 			free(info);
-			break;
 		}
-		free(info);
+		free(tokens);
 	}
-	free(tokens);
 
 	if (foundToken < 0)
 		return -3;

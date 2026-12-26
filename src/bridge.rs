@@ -159,6 +159,7 @@ mod ffi {
         pub fn renku_mc_install_ipc_filter() -> i32;
         pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
         pub fn renku_mc_poll_dismiss() -> i32;
+        pub fn renku_mc_is_team_mission_control(team: i32) -> i32;
         pub fn renku_mc_send_dismiss_to_running() -> i32;
         pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
         pub fn renku_mc_has_native_workspace_transition() -> i32;
@@ -693,6 +694,19 @@ pub fn capture_screen_scaled(max_w: u32, max_h: u32) -> Option<PreviewImage> {
         let _ = (max_w, max_h);
     }
     None
+}
+
+pub fn is_team_mission_control(team: i32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: pure read-only BRoster team signature check.
+        unsafe { ffi::renku_mc_is_team_mission_control(team) != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = team;
+        true
+    }
 }
 
 pub fn capture_special_window(
