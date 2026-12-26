@@ -509,6 +509,107 @@ impl WorkspaceSlideTimeline {
     }
 }
 
+/// Clipped destination rectangles covering 100% of the viewport for a single
+/// workspace slide frame (outgoing slice, dark separator gutter, incoming slice).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlideCompositeRects {
+    pub outgoing_dst: Option<Rect>,
+    pub gutter: Option<Rect>,
+    pub incoming_dst: Option<Rect>,
+}
+
+fn clip_rect_to_screen(r: Rect, sw: f32, sh: f32) -> Option<Rect> {
+    let x0 = r.x.max(0.0).min(sw);
+    let y0 = r.y.max(0.0).min(sh);
+    let x1 = r.right().max(0.0).min(sw);
+    let y1 = r.bottom().max(0.0).min(sh);
+    if x1 - x0 >= 0.5 && y1 - y0 >= 0.5 {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        None
+    }
+}
+
+/// Computes non-overlapping, viewport-clipped destination rectangles for the
+/// outgoing space, 28px separator gutter, and incoming space.
+pub fn compute_slide_composite_rects(sw: f32, sh: f32, pose: SlidePose) -> SlideCompositeRects {
+    let out_raw = Rect::new(pose.outgoing_dx, pose.outgoing_dy, sw, sh);
+    let outgoing_dst = clip_rect_to_screen(out_raw, sw, sh);
+    if pose.is_bouncing {
+        let gutter = if pose.outgoing_dx > 0.5 {
+            clip_rect_to_screen(Rect::new(0.0, 0.0, pose.outgoing_dx, sh), sw, sh)
+        } else if pose.outgoing_dx < -0.5 {
+            clip_rect_to_screen(
+                Rect::new(sw + pose.outgoing_dx, 0.0, -pose.outgoing_dx, sh),
+                sw,
+                sh,
+            )
+        } else if pose.outgoing_dy > 0.5 {
+            clip_rect_to_screen(Rect::new(0.0, 0.0, sw, pose.outgoing_dy), sw, sh)
+        } else if pose.outgoing_dy < -0.5 {
+            clip_rect_to_screen(
+                Rect::new(0.0, sh + pose.outgoing_dy, sw, -pose.outgoing_dy),
+                sw,
+                sh,
+            )
+        } else {
+            None
+        };
+        return SlideCompositeRects {
+            outgoing_dst,
+            gutter,
+            incoming_dst: None,
+        };
+    }
+
+    let in_raw = Rect::new(pose.incoming_dx, pose.incoming_dy, sw, sh);
+    let incoming_dst = clip_rect_to_screen(in_raw, sw, sh);
+    let gutter = if (pose.incoming_dx - pose.outgoing_dx).abs() >= 1.0 {
+        let (gx, gw) = if pose.incoming_dx >= pose.outgoing_dx {
+            let x0 = out_raw.right();
+            (x0, (in_raw.x - x0).max(0.0))
+        } else {
+            let x0 = in_raw.right();
+            (x0, (out_raw.x - x0).max(0.0))
+        };
+        clip_rect_to_screen(Rect::new(gx, 0.0, gw, sh), sw, sh)
+    } else if (pose.incoming_dy - pose.outgoing_dy).abs() >= 1.0 {
+        let (gy, gh) = if pose.incoming_dy >= pose.outgoing_dy {
+            let y0 = out_raw.bottom();
+            (y0, (in_raw.y - y0).max(0.0))
+        } else {
+            let y0 = in_raw.bottom();
+            (y0, (out_raw.y - y0).max(0.0))
+        };
+        clip_rect_to_screen(Rect::new(0.0, gy, sw, gh), sw, sh)
+    } else {
+        None
+    };
+
+    SlideCompositeRects {
+        outgoing_dst,
+        gutter,
+        incoming_dst,
+    }
+}
+
+/// Returns `true` when the target workspace's saved display mode differs from
+/// the active workspace and must be synced before activation to prevent a
+/// hardware display modeset flash.
+pub fn needs_workspace_mode_sync(
+    from_w: u16,
+    from_h: u16,
+    from_space: u32,
+    to_w: u16,
+    to_h: u16,
+    to_space: u32,
+) -> bool {
+    if from_w == 0 || from_h == 0 {
+        return false;
+    }
+    from_w != to_w || from_h != to_h || from_space != to_space
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,5 +792,40 @@ mod tests {
         // Reduce motion snaps immediately
         let mut rm = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 2048.0, 1280.0, true, 0);
         assert!(rm.advance(0.0).finished);
+    }
+
+    #[test]
+    fn slide_pane_slices_tile_full_screen_without_gaps_or_overlap() {
+        let slide = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 2048.0, 1280.0, false, 0);
+        for step in 0..=10 {
+            let u = step as f32 / 10.0;
+            let pose = slide.sample_at(u);
+            let layout = compute_slide_composite_rects(2048.0, 1280.0, pose);
+            let mut covered_w = 0.0f32;
+            if let Some(out) = layout.outgoing_dst {
+                assert!(out.x >= 0.0 && out.right() <= 2048.5);
+                covered_w += out.w;
+            }
+            if let Some(g) = layout.gutter {
+                assert!(g.x >= 0.0 && g.right() <= 2048.5);
+                covered_w += g.w;
+            }
+            if let Some(inc) = layout.incoming_dst {
+                assert!(inc.x >= 0.0 && inc.right() <= 2048.5);
+                covered_w += inc.w;
+            }
+            assert!(
+                (covered_w - 2048.0).abs() <= 1.5,
+                "u={u}: covered_w={covered_w} layout={layout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_mode_sync_detects_mismatched_resolution_or_colorspace() {
+        assert!(needs_workspace_mode_sync(2048, 1280, 0x0008, 2880, 1800, 0x0008));
+        assert!(needs_workspace_mode_sync(2048, 1280, 0x0008, 2048, 1280, 0x0005));
+        assert!(!needs_workspace_mode_sync(2048, 1280, 0x0008, 2048, 1280, 0x0008));
+        assert!(!needs_workspace_mode_sync(0, 0, 0, 2880, 1800, 0x0008));
     }
 }

@@ -6,7 +6,9 @@
 #include <Deskbar.h>
 #include <Entry.h>
 #include <File.h>
+#include <Font.h>
 #include <InterfaceDefs.h>
+#include <Locker.h>
 #include <Message.h>
 #include <MessageFilter.h>
 #include <Messenger.h>
@@ -16,6 +18,7 @@
 #include <Roster.h>
 #include <Screen.h>
 #include <String.h>
+#include <View.h>
 #include <Window.h>
 
 #include <algorithm>
@@ -149,6 +152,7 @@ typedef status_t (*BounceWorkspaceEdgeFn)(int32, int32);
 
 static const uint32 kMsgSwitchWorkspace = 'MCsw';
 static const uint32 kMsgToggleDismiss = 'MCtg';
+static const uint32 kMsgSetDeskbarSlideHidden = 'RShd';
 static std::mutex gIpcMutex;
 static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
 static std::atomic<bool> gPendingDismiss{false};
@@ -388,6 +392,33 @@ renku_mc_workspace_layout(int32_t* out_cols, int32_t* out_rows, int32_t* out_cur
 }
 
 int32_t
+renku_mc_sync_workspace_mode(int32_t from_ws, int32_t to_ws)
+{
+	if (from_ws < 0 || from_ws >= 32 || to_ws < 0 || to_ws >= 32 || from_ws == to_ws)
+		return 0;
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (!screen.IsValid())
+		return -1;
+	display_mode curMode = {};
+	display_mode dstMode = {};
+	if (screen.GetMode(static_cast<uint32>(from_ws), &curMode) != B_OK)
+		return -2;
+	if (curMode.virtual_width == 0 || curMode.virtual_height == 0)
+		return -3;
+	bool needsSync = true;
+	if (screen.GetMode(static_cast<uint32>(to_ws), &dstMode) == B_OK) {
+		needsSync = (dstMode.virtual_width != curMode.virtual_width
+			|| dstMode.virtual_height != curMode.virtual_height
+			|| dstMode.space != curMode.space);
+	}
+	if (needsSync) {
+		if (screen.SetMode(static_cast<uint32>(to_ws), &curMode, true) != B_OK)
+			return -4;
+	}
+	return 0;
+}
+
+int32_t
 renku_mc_activate_workspace(int32_t index)
 {
 	if (index < 0 || index >= 32)
@@ -401,8 +432,14 @@ renku_mc_set_workspace_layout(int32_t cols, int32_t rows)
 {
 	if (cols < 1 || rows < 1 || cols > 32 || rows > 32 || cols * rows > 32)
 		return -1;
+	int32 curWs = current_workspace();
 	BPrivate::set_workspaces_layout(static_cast<uint32>(cols),
 		static_cast<uint32>(rows));
+	int32 total = cols * rows;
+	for (int32 ws = 0; ws < total; ++ws) {
+		if (ws != curWs)
+			renku_mc_sync_workspace_mode(curWs, ws);
+	}
 	return 0;
 }
 
@@ -869,7 +906,8 @@ renku_mc_send_dismiss_to_running(void)
 int32_t
 renku_mc_send_workspace_switch_to_running(int32_t dx, int32_t dy)
 {
-	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+	// Do NOT construct a temporary ScopedBApp here: if no running Exposé is
+	// found, run_native_workspace_slide() constructs the single process BApplication.
 	if (be_roster == nullptr)
 		return 0;
 
@@ -1075,6 +1113,753 @@ renku_mc_capture_special_window(int32_t kind, int32_t max_w, int32_t max_h,
 
 	return renku_mc_capture_window_preview(foundToken, max_w, max_h, out_bgra,
 		out_cap, out_w, out_h);
+}
+
+static bool
+set_deskbar_target_hidden(const char* sig, bool hidden, bool* outUsedScripting)
+{
+	if (sig == nullptr || be_roster == nullptr || !be_roster->IsRunning(sig))
+		return false;
+	BMessenger target(sig);
+	if (!target.IsValid())
+		return false;
+
+	// Prefer RenkuDeskbar's synchronous hide/show IPC (hides + Sync()s Window 0
+	// and arms a 2.5s failsafe auto-restore watchdog).
+	if (outUsedScripting == nullptr || !*outUsedScripting) {
+		BMessage req(kMsgSetDeskbarSlideHidden);
+		req.AddBool("hidden", hidden);
+		BMessage reply;
+		int32 err = B_ERROR;
+		if (target.SendMessage(&req, &reply, 250000, 250000) == B_OK
+			&& reply.FindInt32("error", &err) == B_OK && err == B_OK) {
+			if (outUsedScripting != nullptr)
+				*outUsedScripting = false;
+			return true;
+		}
+	}
+
+	// Fallback for legacy Haiku Deskbar via standard BWindow "Hidden" scripting.
+	BMessage scriptReq(B_SET_PROPERTY);
+	scriptReq.AddSpecifier("Hidden");
+	scriptReq.AddSpecifier("Window", static_cast<int32>(0));
+	scriptReq.AddBool("data", hidden);
+	BMessage scriptReply;
+	if (target.SendMessage(&scriptReq, &scriptReply, 250000, 250000) == B_OK) {
+		if (outUsedScripting != nullptr)
+			*outUsedScripting = true;
+		return true;
+	}
+	return false;
+}
+
+struct ScopedDeskbarHide {
+	bool hidSystem = false;
+	bool hidPreview = false;
+	bool systemScripting = false;
+	bool previewScripting = false;
+
+	ScopedDeskbarHide()
+	{
+		hidSystem = set_deskbar_target_hidden("application/x-vnd.Be-TSKB", true,
+			&systemScripting);
+		hidPreview = set_deskbar_target_hidden("application/x-vnd.RenkuOS-Deskbar", true,
+			&previewScripting);
+	}
+
+	void Restore()
+	{
+		if (hidSystem) {
+			set_deskbar_target_hidden("application/x-vnd.Be-TSKB", false, &systemScripting);
+			hidSystem = false;
+		}
+		if (hidPreview) {
+			set_deskbar_target_hidden("application/x-vnd.RenkuOS-Deskbar", false,
+				&previewScripting);
+			hidPreview = false;
+		}
+	}
+
+	~ScopedDeskbarHide()
+	{
+		Restore();
+	}
+};
+
+int32_t
+renku_mc_set_deskbar_hidden(uint8_t hidden)
+{
+	bool s1 = false;
+	bool s2 = false;
+	bool ok1 = set_deskbar_target_hidden("application/x-vnd.Be-TSKB", hidden != 0, &s1);
+	bool ok2 = set_deskbar_target_hidden("application/x-vnd.RenkuOS-Deskbar", hidden != 0, &s2);
+	return (ok1 || ok2) ? 0 : -1;
+}
+
+namespace {
+
+static void
+blit_bitmap_rect(const BBitmap* src, int32 srcX, int32 srcY, BBitmap* dst,
+	int32 dstX, int32 dstY, int32 copyW, int32 copyH)
+{
+	if (src == nullptr || dst == nullptr || copyW <= 0 || copyH <= 0)
+		return;
+	int32 sw = src->Bounds().IntegerWidth() + 1;
+	int32 sh = src->Bounds().IntegerHeight() + 1;
+	int32 dw = dst->Bounds().IntegerWidth() + 1;
+	int32 dh = dst->Bounds().IntegerHeight() + 1;
+
+	if (srcX < 0) { dstX -= srcX; copyW += srcX; srcX = 0; }
+	if (srcY < 0) { dstY -= srcY; copyH += srcY; srcY = 0; }
+	if (dstX < 0) { srcX -= dstX; copyW += dstX; dstX = 0; }
+	if (dstY < 0) { srcY -= dstY; copyH += dstY; dstY = 0; }
+	if (srcX + copyW > sw) copyW = sw - srcX;
+	if (srcY + copyH > sh) copyH = sh - srcY;
+	if (dstX + copyW > dw) copyW = dw - dstX;
+	if (dstY + copyH > dh) copyH = dh - dstY;
+	if (copyW <= 0 || copyH <= 0)
+		return;
+
+	const uint8_t* sbase = static_cast<const uint8_t*>(src->Bits());
+	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
+	int32 sbpr = src->BytesPerRow();
+	int32 dbpr = dst->BytesPerRow();
+	size_t rowBytes = static_cast<size_t>(copyW) * 4;
+	for (int32 y = 0; y < copyH; ++y) {
+		std::memcpy(
+			dbase + static_cast<size_t>(dstY + y) * dbpr + static_cast<size_t>(dstX) * 4,
+			sbase + static_cast<size_t>(srcY + y) * sbpr + static_cast<size_t>(srcX) * 4,
+			rowBytes);
+	}
+}
+
+static void
+blend_rgba_onto_rgb32(const BBitmap* src, int32 srcX, int32 srcY, BBitmap* dst,
+	int32 dstX, int32 dstY, int32 copyW, int32 copyH)
+{
+	if (src == nullptr || dst == nullptr || copyW <= 0 || copyH <= 0)
+		return;
+	int32 sw = src->Bounds().IntegerWidth() + 1;
+	int32 sh = src->Bounds().IntegerHeight() + 1;
+	int32 dw = dst->Bounds().IntegerWidth() + 1;
+	int32 dh = dst->Bounds().IntegerHeight() + 1;
+
+	if (srcX < 0) { dstX -= srcX; copyW += srcX; srcX = 0; }
+	if (srcY < 0) { dstY -= srcY; copyH += srcY; srcY = 0; }
+	if (dstX < 0) { srcX -= dstX; copyW += dstX; dstX = 0; }
+	if (dstY < 0) { srcY -= dstY; copyH += dstY; dstY = 0; }
+	if (srcX + copyW > sw) copyW = sw - srcX;
+	if (srcY + copyH > sh) copyH = sh - srcY;
+	if (dstX + copyW > dw) copyW = dw - dstX;
+	if (dstY + copyH > dh) copyH = dh - dstY;
+	if (copyW <= 0 || copyH <= 0)
+		return;
+
+	const uint8_t* sbase = static_cast<const uint8_t*>(src->Bits());
+	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
+	int32 sbpr = src->BytesPerRow();
+	int32 dbpr = dst->BytesPerRow();
+	for (int32 y = 0; y < copyH; ++y) {
+		const uint8_t* sp = sbase + static_cast<size_t>(srcY + y) * sbpr
+			+ static_cast<size_t>(srcX) * 4;
+		uint8_t* dp = dbase + static_cast<size_t>(dstY + y) * dbpr
+			+ static_cast<size_t>(dstX) * 4;
+		for (int32 x = 0; x < copyW; ++x) {
+			uint32_t a = sp[3];
+			if (a == 255) {
+				dp[0] = sp[0];
+				dp[1] = sp[1];
+				dp[2] = sp[2];
+				dp[3] = 255;
+			} else if (a > 0) {
+				uint32_t inv = 255 - a;
+				dp[0] = static_cast<uint8_t>((sp[0] * a + dp[0] * inv + 127) / 255);
+				dp[1] = static_cast<uint8_t>((sp[1] * a + dp[1] * inv + 127) / 255);
+				dp[2] = static_cast<uint8_t>((sp[2] * a + dp[2] * inv + 127) / 255);
+				dp[3] = 255;
+			}
+			sp += 4;
+			dp += 4;
+		}
+	}
+}
+
+static void
+fill_bitmap_rect(BBitmap* dst, int32 x, int32 y, int32 w, int32 h, uint32_t bgraPixel)
+{
+	if (dst == nullptr || w <= 0 || h <= 0)
+		return;
+	int32 dw = dst->Bounds().IntegerWidth() + 1;
+	int32 dh = dst->Bounds().IntegerHeight() + 1;
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > dw) w = dw - x;
+	if (y + h > dh) h = dh - y;
+	if (w <= 0 || h <= 0)
+		return;
+
+	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
+	int32 dbpr = dst->BytesPerRow();
+	for (int32 row = 0; row < h; ++row) {
+		uint32_t* p = reinterpret_cast<uint32_t*>(
+			dbase + static_cast<size_t>(y + row) * dbpr + static_cast<size_t>(x) * 4);
+		for (int32 col = 0; col < w; ++col)
+			p[col] = bgraPixel;
+	}
+}
+
+static void
+draw_space_indicator_pill(BView* view, int32 sw, int32 sh, const char* label,
+	int32 activeWs, int32 totalWs, bool isDark, float alpha)
+{
+	if (view == nullptr || alpha <= 0.02f)
+		return;
+	int32 dotsCount = std::clamp<int32>(totalWs, 1, 12);
+	BFont font(be_plain_font);
+	font.SetSize(13.5f);
+	view->SetFont(&font);
+
+	const char* text = (label != nullptr && label[0] != '\0') ? label : "Workspace";
+	float textW = view->StringWidth(text);
+	font_height fh;
+	font.GetHeight(&fh);
+
+	float dotsW = static_cast<float>(dotsCount - 1) * (7.0f + 6.0f) + 20.0f;
+	float pillW = std::ceil(16.0f + textW + 12.0f + dotsW + 16.0f);
+	float pillH = 34.0f;
+	float pillX = std::floor((static_cast<float>(sw) - pillW) * 0.5f);
+	float pillY = static_cast<float>(sh) - 28.0f - pillH;
+	BRect pillRect(pillX, pillY, pillX + pillW - 1.0f, pillY + pillH - 1.0f);
+
+	auto scaleAlpha = [alpha](uint8 baseA) -> uint8 {
+		return static_cast<uint8>(std::clamp(std::round(baseA * alpha), 0.0f, 255.0f));
+	};
+
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+
+	rgb_color bg = isDark
+		? rgb_color{0x16, 0x1B, 0x24, scaleAlpha(220)}
+		: rgb_color{0xF0, 0xF4, 0xF8, scaleAlpha(232)};
+	rgb_color border = isDark
+		? rgb_color{0xFF, 0xFF, 0xFF, scaleAlpha(44)}
+		: rgb_color{0x16, 0x24, 0x36, scaleAlpha(56)};
+	rgb_color fg = isDark
+		? rgb_color{0xF4, 0xF7, 0xFB, scaleAlpha(255)}
+		: rgb_color{0x16, 0x20, 0x2C, scaleAlpha(255)};
+	rgb_color gold{0xFF, 0xCB, 0x00, scaleAlpha(255)};
+	rgb_color idleDot = isDark
+		? rgb_color{0xFF, 0xFF, 0xFF, scaleAlpha(78)}
+		: rgb_color{0x16, 0x24, 0x36, scaleAlpha(74)};
+
+	view->SetHighColor(bg);
+	view->FillRoundRect(pillRect, 11.0f, 11.0f);
+	view->SetHighColor(border);
+	view->StrokeRoundRect(pillRect, 11.0f, 11.0f);
+
+	float baselineY = pillY + (pillH + fh.ascent - fh.descent) * 0.5f;
+	view->SetHighColor(fg);
+	view->DrawString(text, BPoint(pillX + 16.0f, baselineY));
+
+	float dotX = pillX + 16.0f + textW + 12.0f;
+	float dotY = pillY + (pillH - 7.0f) * 0.5f;
+	for (int32 i = 0; i < dotsCount; ++i) {
+		bool active = (i == activeWs);
+		float dw = active ? 20.0f : 7.0f;
+		view->SetHighColor(active ? gold : idleDot);
+		view->FillRoundRect(BRect(dotX, dotY, dotX + dw - 1.0f, dotY + 6.0f), 3.5f, 3.5f);
+		dotX += dw + 6.0f;
+	}
+	view->PopState();
+}
+
+static BBitmap*
+compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
+{
+	BBitmap* bmp = new (std::nothrow) BBitmap(
+		BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
+		B_RGB32);
+	if (bmp == nullptr || bmp->InitCheck() != B_OK || bmp->Bits() == nullptr) {
+		delete bmp;
+		return nullptr;
+	}
+
+	BScreen screen(B_MAIN_SCREEN_ID);
+	rgb_color bg = screen.DesktopColor();
+	uint32_t bgPx = (0xFFu << 24)
+		| (static_cast<uint32_t>(bg.red) << 16)
+		| (static_cast<uint32_t>(bg.green) << 8)
+		| static_cast<uint32_t>(bg.blue);
+	fill_bitmap_rect(bmp, 0, 0, sw, sh, bgPx);
+
+	// 1. Capture Tracker's "Desktop" wallpaper/icon layer at native 1:1 resolution
+	int32* tokens = nullptr;
+	int32 tokenCount = 0;
+	int32 desktopToken = -1;
+	if (BPrivate::get_window_order(ws, &tokens, &tokenCount) == B_OK
+		&& tokens != nullptr && tokenCount > 0) {
+		for (int32 i = 0; i < tokenCount; ++i) {
+			client_window_info* info = get_window_info(tokens[i]);
+			if (info == nullptr)
+				continue;
+			bool isDesktop = (info->show_hide_level == 0
+				&& info->tab_height <= 0.0f && info->border_size <= 0.0f
+				&& std::strcmp(info->name, "Desktop") == 0);
+			int32 tok = info->server_token;
+			free(info);
+			if (isDesktop) {
+				desktopToken = tok;
+				break;
+			}
+		}
+		free(tokens);
+	}
+	if (desktopToken >= 0) {
+		BBitmap deskBmp(BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
+			B_RGBA32);
+		if (deskBmp.InitCheck() == B_OK && deskBmp.Bits() != nullptr) {
+			std::memset(deskBmp.Bits(), 0, deskBmp.BitsLength());
+			BRect used;
+			if (BPrivate::get_window_preview(desktopToken, &deskBmp,
+					BPrivate::WINDOW_PREVIEW_FIT, &used) == B_OK && used.IsValid()) {
+				int32 uw = std::min<int32>(sw, static_cast<int32>(std::ceil(used.right)) + 1);
+				int32 uh = std::min<int32>(sh, static_cast<int32>(std::ceil(used.bottom)) + 1);
+				blend_rgba_onto_rgb32(&deskBmp, 0, 0, bmp, 0, 0, uw, uh);
+			}
+		}
+	}
+
+	// 2. Composite all visible normal windows on target workspace back-to-front at 1:1
+	//    (Deskbar is explicitly excluded by is_candidate_window -> NEVER shown during slide!)
+	McWindowInfo wins[64];
+	int32 count = renku_mc_list_windows(ws, wins, 64);
+	for (int32 i = count - 1; i >= 0; --i) {
+		const McWindowInfo& w = wins[i];
+		if (w.is_minimized != 0)
+			continue;
+		int32 ww = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_w)), 16, sw);
+		int32 wh = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_h)), 16, sh);
+		BBitmap winBmp(BRect(0, 0, static_cast<float>(ww - 1), static_cast<float>(wh - 1)),
+			B_RGBA32);
+		if (winBmp.InitCheck() != B_OK || winBmp.Bits() == nullptr)
+			continue;
+		std::memset(winBmp.Bits(), 0, winBmp.BitsLength());
+		BRect used;
+		if (BPrivate::get_window_preview(w.token, &winBmp,
+				BPrivate::WINDOW_PREVIEW_FIT | BPrivate::WINDOW_PREVIEW_DECORATOR,
+				&used) == B_OK && used.IsValid()) {
+			int32 uw = std::min<int32>(ww, static_cast<int32>(std::ceil(used.right)) + 1);
+			int32 uh = std::min<int32>(wh, static_cast<int32>(std::ceil(used.bottom)) + 1);
+			blend_rgba_onto_rgb32(&winBmp, 0, 0, bmp,
+				static_cast<int32>(std::round(w.frame_x)),
+				static_cast<int32>(std::round(w.frame_y)), uw, uh);
+		}
+	}
+	return bmp;
+}
+
+class NativeSlideView : public BView {
+public:
+	NativeSlideView(BRect frame, BBitmap* backBmp, BLocker* backLock, sem_id firstDrawSem)
+		:
+		BView(frame, "renku_slide_view", B_FOLLOW_ALL, B_WILL_DRAW),
+		fBackBmp(backBmp),
+		fBackLock(backLock),
+		fFirstDrawSem(firstDrawSem),
+		fSignaledFirstDraw(false)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void Draw(BRect updateRect) override
+	{
+		if (fBackLock != nullptr && fBackLock->Lock()) {
+			if (fBackBmp != nullptr)
+				DrawBitmap(fBackBmp, updateRect, updateRect);
+			fBackLock->Unlock();
+		}
+		if (!fSignaledFirstDraw && fFirstDrawSem >= B_OK) {
+			fSignaledFirstDraw = true;
+			Sync();
+			release_sem(fFirstDrawSem);
+		}
+	}
+
+private:
+	BBitmap* fBackBmp;
+	BLocker* fBackLock;
+	sem_id fFirstDrawSem;
+	bool fSignaledFirstDraw;
+};
+
+class NativeSlideWindow : public BWindow {
+public:
+	NativeSlideWindow(BRect frame, BBitmap* backBmp, BLocker* backLock, sem_id firstDrawSem)
+		:
+		BWindow(frame, "RenkuWorkspaceSlide", B_NO_BORDER_WINDOW_LOOK,
+			B_FLOATING_ALL_WINDOW_FEEL,
+			B_NOT_MOVABLE | B_NOT_RESIZABLE | B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK,
+			B_ALL_WORKSPACES),
+		fCancelled(false)
+	{
+		fView = new (std::nothrow) NativeSlideView(Bounds(), backBmp, backLock, firstDrawSem);
+		if (fView != nullptr)
+			AddChild(fView);
+	}
+
+	NativeSlideView* SlideView() const { return fView; }
+	bool WasCancelled() const { return fCancelled.load(std::memory_order_acquire); }
+
+	void DispatchMessage(BMessage* message, BHandler* handler) override
+	{
+		if (message != nullptr && message->what == B_KEY_DOWN) {
+			int32 key = 0;
+			const char* bytes = nullptr;
+			message->FindInt32("key", &key);
+			message->FindString("bytes", &bytes);
+			if (key == 0x01 || (bytes != nullptr && bytes[0] == B_ESCAPE)) {
+				fCancelled.store(true, std::memory_order_release);
+				return;
+			}
+		}
+		BWindow::DispatchMessage(message, handler);
+	}
+
+private:
+	NativeSlideView* fView;
+	std::atomic<bool> fCancelled;
+};
+
+static void
+render_slide_frame_into_backbuffer(BBitmap* backBmp, BView* backView,
+	const BBitmap* fromBmp, const BBitmap* toBmp, int32 sw, int32 sh,
+	float outDx, float outDy, float inDx, float inDy, bool bouncing,
+	const char* label, int32 displayWs, int32 totalWs, bool isDark, float pillAlpha)
+{
+	static constexpr uint32_t kGutterBgra = 0xFF0B1018u;
+	int32 odx = static_cast<int32>(std::round(outDx));
+	int32 ody = static_cast<int32>(std::round(outDy));
+
+	// Clear gutter / uncovered margins cleanly first
+	if (bouncing) {
+		if (odx > 0)
+			fill_bitmap_rect(backBmp, 0, 0, odx, sh, kGutterBgra);
+		else if (odx < 0)
+			fill_bitmap_rect(backBmp, sw + odx, 0, -odx, sh, kGutterBgra);
+		if (ody > 0)
+			fill_bitmap_rect(backBmp, 0, 0, sw, ody, kGutterBgra);
+		else if (ody < 0)
+			fill_bitmap_rect(backBmp, 0, sh + ody, sw, -ody, kGutterBgra);
+		blit_bitmap_rect(fromBmp, 0, 0, backBmp, odx, ody, sw, sh);
+	} else {
+		int32 idx = static_cast<int32>(std::round(inDx));
+		int32 idy = static_cast<int32>(std::round(inDy));
+
+		// Horizontal or vertical gutter strip
+		if (idx != odx) {
+			int32 gx = (idx >= odx) ? (odx + sw) : (idx + sw);
+			int32 gw = (idx >= odx) ? (idx - gx) : (odx - gx);
+			if (gw > 0)
+				fill_bitmap_rect(backBmp, gx, 0, gw, sh, kGutterBgra);
+		}
+		if (idy != ody) {
+			int32 gy = (idy >= ody) ? (ody + sh) : (idy + sh);
+			int32 gh = (idy >= ody) ? (idy - gy) : (ody - gy);
+			if (gh > 0)
+				fill_bitmap_rect(backBmp, 0, gy, sw, gh, kGutterBgra);
+		}
+
+		blit_bitmap_rect(fromBmp, 0, 0, backBmp, odx, ody, sw, sh);
+		if (toBmp != nullptr)
+			blit_bitmap_rect(toBmp, 0, 0, backBmp, idx, idy, sw, sh);
+	}
+
+	if (pillAlpha > 0.02f && backView != nullptr && backBmp->Lock()) {
+		draw_space_indicator_pill(backView, sw, sh, label, displayWs, totalWs,
+			isDark, pillAlpha);
+		backView->Sync();
+		backBmp->Unlock();
+	}
+}
+
+} // namespace
+
+int32_t
+renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
+	float dir_x, float dir_y, int32_t total_workspaces, const char* label,
+	uint8_t is_dark, float preview_progress, uint8_t keep_open,
+	uint8_t reduce_motion, uint8_t force_overlay)
+{
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+
+	// Resolve real layout/current workspace if caller passed sentinel -2
+	int32 curWs = (from_ws >= 0) ? from_ws : current_workspace();
+	uint32 cols = 1, rows = 1;
+	BPrivate::get_workspaces_layout(&cols, &rows);
+	int32 totalWs = (total_workspaces > 0) ? total_workspaces
+		: std::max<int32>(1, static_cast<int32>(cols * rows));
+
+	// Resolve target workspace from direction if caller passed sentinel -2
+	int32 dstWs = target_ws;
+	if (dstWs == -2) {
+		if (dir_x < -0.5f)
+			dstWs = (curWs > 0) ? (curWs - 1) : -1;
+		else if (dir_x > 0.5f)
+			dstWs = (curWs + 1 < totalWs) ? (curWs + 1) : -1;
+		else if (dir_y < -0.5f)
+			dstWs = (curWs >= static_cast<int32>(cols)) ? (curWs - static_cast<int32>(cols)) : -1;
+		else if (dir_y > 0.5f)
+			dstWs = (curWs + static_cast<int32>(cols) < totalWs)
+				? (curWs + static_cast<int32>(cols)) : -1;
+		else
+			dstWs = -1;
+	}
+
+	// Recompute slide vector if horizontal wrap across rows
+	float slideDirX = dir_x;
+	float slideDirY = dir_y;
+	if (dstWs >= 0 && cols > 0) {
+		int32 fc = curWs % static_cast<int32>(cols);
+		int32 fr = curWs / static_cast<int32>(cols);
+		int32 tc = dstWs % static_cast<int32>(cols);
+		int32 tr = dstWs / static_cast<int32>(cols);
+		if (fc == tc && fr != tr) {
+			slideDirX = 0.0f;
+			slideDirY = (tr > fr) ? 1.0f : -1.0f;
+		} else {
+			slideDirX = (dstWs > curWs) ? 1.0f : -1.0f;
+			slideDirY = 0.0f;
+		}
+	}
+
+	// 1. Sync target workspace display_mode BEFORE activating so we NEVER
+	//    trigger a hardware modeset / black screen flash!
+	if (dstWs >= 0)
+		renku_mc_sync_workspace_mode(curWs, dstWs);
+
+	// Delegate to native app_server compositor transition when available
+	if (force_overlay == 0 && keep_open == 0 && preview_progress < 0.0f
+		&& renku_mc_has_native_workspace_transition() != 0) {
+		if (dstWs >= 0) {
+			activate_workspace(dstWs);
+		} else {
+			BounceWorkspaceEdgeFn fn = resolve_bounce_workspace_edge();
+			if (fn != nullptr)
+				fn(static_cast<int32>(std::round(dir_x)), static_cast<int32>(std::round(dir_y)));
+		}
+		return 0;
+	}
+
+	// Instant snap when reduce_motion is enabled without visual preview
+	if (reduce_motion != 0 && preview_progress < 0.0f && keep_open == 0) {
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return 0;
+	}
+
+	// 2. Hide both old and new Deskbar for the entire duration of the slide
+	//    (RAII guard guarantees restoration on every return path!).
+	ScopedDeskbarHide deskbarGuard;
+
+	BScreen screen(B_MAIN_SCREEN_ID);
+	if (!screen.IsValid())
+		return -1;
+	// Wait one retrace after Deskbar Hide()+Sync() so framebuffer has zero Deskbar.
+	screen.WaitForRetrace(25000);
+	snooze(10000);
+
+	// 3. Capture native 1:1 outgoing workspace framebuffer (WITHOUT Deskbar!).
+	BBitmap* fromBmp = nullptr;
+	if (screen.GetBitmap(&fromBmp, false) != B_OK || fromBmp == nullptr
+		|| fromBmp->Bits() == nullptr) {
+		delete fromBmp;
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return -2;
+	}
+
+	int32 sw = fromBmp->Bounds().IntegerWidth() + 1;
+	int32 sh = fromBmp->Bounds().IntegerHeight() + 1;
+
+	// 4. Create offscreen double-buffer initialized with exact Frame-0 `fromBmp`.
+	BBitmap* backBmp = new (std::nothrow) BBitmap(
+		BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
+		B_RGB32, true);
+	if (backBmp == nullptr || backBmp->InitCheck() != B_OK || backBmp->Bits() == nullptr) {
+		delete backBmp;
+		delete fromBmp;
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return -3;
+	}
+	BView* backView = new (std::nothrow) BView(backBmp->Bounds(), "slide_back_view",
+		B_FOLLOW_NONE, B_WILL_DRAW | B_SUBPIXEL_PRECISE);
+	if (backView != nullptr)
+		backBmp->AddChild(backView);
+	blit_bitmap_rect(fromBmp, 0, 0, backBmp, 0, 0, sw, sh);
+
+	// 5. Open fullscreen borderless overlay OFF-SCREEN at positive x=(sw+64)
+	//    so app_server allocates and fills the WindowBuffer with exact Frame-0
+	//    `fromBmp` BEFORE moving atomically onto (0, 0) — eliminating the
+	//    1-frame zeroed-black WindowBuffer compositor flash!
+	BLocker backLock("renku_slide_back");
+	sem_id firstDrawSem = create_sem(0, "renku_slide_first_draw");
+	float offX = static_cast<float>(sw) + 64.0f;
+	NativeSlideWindow* overlay = new (std::nothrow) NativeSlideWindow(
+		BRect(offX, 0.0f, offX + static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
+		backBmp, &backLock, firstDrawSem);
+	if (overlay == nullptr || overlay->SlideView() == nullptr) {
+		if (firstDrawSem >= B_OK)
+			delete_sem(firstDrawSem);
+		delete overlay;
+		delete backBmp;
+		delete fromBmp;
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return -4;
+	}
+	overlay->Show();
+	if (firstDrawSem >= B_OK) {
+		acquire_sem_etc(firstDrawSem, 1, B_RELATIVE_TIMEOUT, 200000);
+		delete_sem(firstDrawSem);
+	}
+	if (overlay->Lock()) {
+		if (backLock.Lock()) {
+			overlay->SlideView()->DrawBitmap(backBmp, B_ORIGIN);
+			overlay->SlideView()->Sync();
+			backLock.Unlock();
+		}
+		overlay->MoveTo(0.0f, 0.0f);
+		overlay->Sync();
+		overlay->Unlock();
+	}
+	screen.WaitForRetrace(25000);
+
+	// 6. Switch to target workspace BEHIND the opaque pixel-identical overlay
+	//    and composite the incoming workspace 1:1 (WITHOUT Deskbar!).
+	BBitmap* toBmp = nullptr;
+	bool bouncing = (dstWs < 0);
+	if (!bouncing) {
+		BPrivate::keep_window_previews(true);
+		activate_workspace(dstWs);
+		// Let newly activated workspace windows & Tracker Desktop flush buffers
+		snooze(45000);
+		toBmp = compose_workspace_bitmap_no_deskbar(dstWs, sw, sh);
+	}
+
+	// Build final localized label (`"<prefix> <N>"`)
+	int32 displayWs = bouncing ? curWs : dstWs;
+	BString fullLabel;
+	if (label != nullptr && label[0] != '\0')
+		fullLabel.SetToFormat("%s %" B_PRId32, label, displayWs + 1);
+	else
+		fullLabel.SetToFormat("Workspace %" B_PRId32, displayWs + 1);
+
+	bool darkMode = (is_dark != 0);
+	if (is_dark == 2) {
+		rgb_color fg = ui_color(B_PANEL_TEXT_COLOR);
+		rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
+		darkMode = (fg.Brightness() > bg.Brightness());
+	}
+
+	static constexpr float kGutterPx = 28.0f;
+	static constexpr float kBouncePeakPx = 54.0f;
+	static constexpr float kSlideDurSecs = 0.28f;
+	static constexpr float kBounceDurSecs = 0.20f;
+
+	auto evalAndPresent = [&](float u, bool hidePill) {
+		u = std::clamp(u, 0.0f, 1.0f);
+		float outDx = 0.0f, outDy = 0.0f, inDx = 0.0f, inDy = 0.0f;
+		float pillAlpha = 0.0f;
+		if (bouncing) {
+			float wave = (u <= 0.0f || u >= 1.0f) ? 0.0f
+				: std::sin(3.14159265f * u) * (1.0f - 0.35f * u) * kBouncePeakPx;
+			outDx = -slideDirX * wave;
+			outDy = -slideDirY * wave;
+			pillAlpha = hidePill ? 0.0f : std::clamp(1.0f - std::fabs(u - 0.5f) * 1.6f, 0.35f, 1.0f);
+		} else {
+			float inv = 1.0f - u;
+			float eased = 1.0f - (inv * inv * inv * inv * inv); // EaseOutQuint
+			float spanX = static_cast<float>(sw) + kGutterPx;
+			float spanY = static_cast<float>(sh) + kGutterPx;
+			outDx = -slideDirX * spanX * eased;
+			outDy = -slideDirY * spanY * eased;
+			inDx = slideDirX * spanX * (1.0f - eased);
+			inDy = slideDirY * spanY * (1.0f - eased);
+			if (!hidePill) {
+				if (preview_progress >= 0.0f)
+					pillAlpha = 1.0f;
+				else if (eased < 0.15f)
+					pillAlpha = std::clamp(eased / 0.15f, 0.4f, 1.0f);
+				else if (eased > 0.85f)
+					pillAlpha = std::clamp((1.0f - eased) / 0.15f, 0.0f, 1.0f);
+				else
+					pillAlpha = 1.0f;
+			}
+		}
+
+		if (backLock.Lock()) {
+			render_slide_frame_into_backbuffer(backBmp, backView, fromBmp, toBmp,
+				sw, sh, outDx, outDy, inDx, inDy, bouncing, fullLabel.String(),
+				displayWs, totalWs, darkMode, pillAlpha);
+			backLock.Unlock();
+		}
+		if (overlay->Lock()) {
+			if (backLock.Lock()) {
+				overlay->SlideView()->DrawBitmap(backBmp, B_ORIGIN);
+				overlay->SlideView()->Sync();
+				backLock.Unlock();
+			}
+			overlay->Unlock();
+		}
+	};
+
+	if (preview_progress >= 0.0f) {
+		evalAndPresent(preview_progress, false);
+		while (keep_open != 0 && !overlay->WasCancelled())
+			snooze(25000);
+	} else {
+		float duration = bouncing ? kBounceDurSecs : kSlideDurSecs;
+		bigtime_t animStart = system_time();
+		for (;;) {
+			if (overlay->WasCancelled())
+				break;
+			bigtime_t frameStart = system_time();
+			float elapsed = static_cast<float>(frameStart - animStart) / 1000000.0f;
+			float u = std::clamp(elapsed / duration, 0.0f, 1.0f);
+			evalAndPresent(u, false);
+			if (u >= 1.0f)
+				break;
+			screen.WaitForRetrace(20000);
+			bigtime_t frameElapsed = system_time() - frameStart;
+			if (frameElapsed < 15000)
+				snooze(15000 - frameElapsed);
+		}
+		// Present final clean settled frame (no pill) matching live Workspace B 1:1
+		evalAndPresent(1.0f, true);
+		screen.WaitForRetrace(20000);
+		if (keep_open != 0) {
+			while (!overlay->WasCancelled())
+				snooze(25000);
+		}
+	}
+
+	// 7. Tear down overlay window BEFORE deleting bitmaps, then restore Deskbar!
+	thread_id winThread = overlay->Thread();
+	if (overlay->Lock())
+		overlay->Quit();
+	if (winThread >= 0) {
+		status_t dummy = 0;
+		wait_for_thread(winThread, &dummy);
+	}
+	delete toBmp;
+	delete backBmp;
+	delete fromBmp;
+
+	// Restore Deskbar cleanly on the destination workspace
+	deskbarGuard.Restore();
+	return 0;
 }
 
 } // extern "C"

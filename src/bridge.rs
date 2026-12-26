@@ -103,6 +103,21 @@ mod ffi {
             out_current: *mut i32,
         ) -> i32;
         pub fn renku_mc_activate_workspace(index: i32) -> i32;
+        pub fn renku_mc_sync_workspace_mode(from_ws: i32, to_ws: i32) -> i32;
+        pub fn renku_mc_set_deskbar_hidden(hidden: u8) -> i32;
+        pub fn renku_mc_run_native_workspace_slide(
+            from_ws: i32,
+            target_ws: i32,
+            dir_x: f32,
+            dir_y: f32,
+            total_workspaces: i32,
+            label: *const c_char,
+            is_dark: u8,
+            preview_progress: f32,
+            keep_open: u8,
+            reduce_motion: u8,
+            force_overlay: u8,
+        ) -> i32;
         pub fn renku_mc_set_workspace_layout(cols: i32, rows: i32) -> i32;
         pub fn renku_mc_keep_previews(keep: u8) -> i32;
         pub fn renku_mc_list_windows(
@@ -257,6 +272,94 @@ pub fn activate_workspace(index: usize) -> bool {
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = index;
+        false
+    }
+}
+
+/// Ensures `to_ws` matches `from_ws`'s display mode before activation so
+/// switching workspaces never triggers a hardware display modeset flash.
+pub fn sync_workspace_mode(from_ws: usize, to_ws: usize) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: bounds checked in C++.
+        return unsafe { ffi::renku_mc_sync_workspace_mode(from_ws as i32, to_ws as i32) } == 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (from_ws, to_ws);
+        false
+    }
+}
+
+/// Temporarily hides or restores Deskbar (`RenkuDeskbar` or legacy `Deskbar`).
+pub fn set_deskbar_hidden(hidden: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: plain boolean FFI.
+        return unsafe { ffi::renku_mc_set_deskbar_hidden(u8::from(hidden)) } == 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = hidden;
+        false
+    }
+}
+
+/// Runs a zero-flash, VSync-locked 60 FPS native 2D `BWindow` + `BBitmap`
+/// workspace slide (or elastic boundary bounce when at the edge of the grid),
+/// syncing target workspace display mode beforehand and hiding both old and
+/// new Deskbar for the duration of the slide.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_workspace_slide(
+    dir_x: f32,
+    dir_y: f32,
+    label_prefix: &str,
+    force_dark: Option<bool>,
+    preview_progress: Option<f32>,
+    keep_open: bool,
+    reduce_motion: bool,
+    force_overlay: bool,
+) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Ok(c_label) = std::ffi::CString::new(label_prefix) else {
+            return false;
+        };
+        let dark_mode: u8 = match force_dark {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => 2, // auto-detect via ui_color inside single BApplication
+        };
+        let prog = preview_progress.unwrap_or(-1.0);
+        // SAFETY: valid CString pointer and scalar parameters.
+        return unsafe {
+            ffi::renku_mc_run_native_workspace_slide(
+                -2,
+                -2,
+                dir_x,
+                dir_y,
+                0,
+                c_label.as_ptr(),
+                dark_mode,
+                prog,
+                u8::from(keep_open),
+                u8::from(reduce_motion),
+                u8::from(force_overlay),
+            )
+        } == 0;
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (
+            dir_x,
+            dir_y,
+            label_prefix,
+            force_dark,
+            preview_progress,
+            keep_open,
+            reduce_motion,
+            force_overlay,
+        );
         false
     }
 }
