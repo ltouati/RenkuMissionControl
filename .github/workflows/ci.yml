@@ -54,7 +54,7 @@ jobs:
             head -n 5 "$f" | grep -q 'SPDX-License-Identifier' || { echo "Missing SPDX: $f"; exit 1; }
           done
           for f in \
-            src/bin/renku-mission-control.rs \
+            src/bin/renku_mission_control/main.rs \
             src/animation.rs \
             src/expose_layout.rs \
             src/i18n.rs \
