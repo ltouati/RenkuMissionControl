@@ -212,36 +212,27 @@ public:
 static BounceWorkspaceEdgeFn
 resolve_bounce_workspace_edge()
 {
-	static std::once_flag once;
-	static BounceWorkspaceEdgeFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<BounceWorkspaceEdgeFn>(
-			dlsym(RTLD_DEFAULT, "_ZN8BPrivate21bounce_workspace_edgeEii"));
-	});
+	// C++11 thread-safe function-local static (uses __cxa_guard_acquire, avoiding
+	// libstdc++ std::call_once TLS R_X86_64_TPOFF64 relocations unsupported by
+	// Haiku's x86_64 runtime_loader).
+	static const BounceWorkspaceEdgeFn fn = reinterpret_cast<BounceWorkspaceEdgeFn>(
+		dlsym(RTLD_DEFAULT, "_ZN8BPrivate21bounce_workspace_edgeEii"));
 	return fn;
 }
 
 static SetWindowWorkspacesFn
 resolve_set_window_workspaces()
 {
-	static std::once_flag once;
-	static SetWindowWorkspacesFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<SetWindowWorkspacesFn>(
-			dlsym(RTLD_DEFAULT, "_ZN8BPrivate21set_window_workspacesEij"));
-	});
+	static const SetWindowWorkspacesFn fn = reinterpret_cast<SetWindowWorkspacesFn>(
+		dlsym(RTLD_DEFAULT, "_ZN8BPrivate21set_window_workspacesEij"));
 	return fn;
 }
 
 static SnapWindowFn
 resolve_snap_window()
 {
-	static std::once_flag once;
-	static SnapWindowFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<SnapWindowFn>(
-			dlsym(RTLD_DEFAULT, "_ZN8BPrivate11snap_windowEi5BRect"));
-	});
+	static const SnapWindowFn fn = reinterpret_cast<SnapWindowFn>(
+		dlsym(RTLD_DEFAULT, "_ZN8BPrivate11snap_windowEi5BRect"));
 	return fn;
 }
 
