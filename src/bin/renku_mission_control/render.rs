@@ -233,23 +233,43 @@ impl MissionControlView {
             let strip_interactive = self.pose.phase == TimelinePhase::Open
                 && !self.timeline.is_animating()
                 && self.slide.is_none();
-            let thumb_node: gpui::AnyElement = if strip_interactive
+
+            let mut slot_body = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(5.0))
+                .child(thumb);
+
+            if !compact {
+                let label = self.catalog.workspace_label(ws_idx + 1);
+                slot_body = slot_body.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(text_col))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(label)),
+                );
+            }
+
+            let body_node: gpui::AnyElement = if strip_interactive
                 && !self.reduce_motion
                 && let Some(appear_key) = self.added_ws.appear_id_for(ws_idx)
             {
-                thumb
+                slot_body
                     .with_appear_transition(
                         ("mc-ws-new", appear_key),
                         Transition::move_edge(Edge::Trailing, 14.0)
-                            .combined(Transition::opacity()),
+                            .combined(Transition::opacity_from(0.45)),
                         Motion::snappy(),
                     )
                     .into_any_element()
             } else {
-                thumb.into_any_element()
+                slot_body.into_any_element()
             };
 
-            let mut slot_inner = div()
+            let slot_inner = div()
                 .id(("mc-ws-tile", ws_idx))
                 .cursor_pointer()
                 .absolute()
@@ -268,22 +288,7 @@ impl MissionControlView {
                         this.switch_workspace(ws_idx, window, cx);
                     }),
                 )
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(5.0))
-                .child(thumb_node);
-
-            if !compact {
-                let label = self.catalog.workspace_label(ws_idx + 1);
-                slot_inner = slot_inner.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(text_col))
-                        .whitespace_nowrap()
-                        .child(SharedString::from(label)),
-                );
-            }
+                .child(body_node);
 
             let extra_h = if compact { 0.0 } else { 20.0 };
             let slot_node: gpui::AnyElement =
