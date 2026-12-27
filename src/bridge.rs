@@ -96,6 +96,8 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        pub fn renku_mc_cli_app_begin() -> i32;
+        pub fn renku_mc_cli_app_end();
         pub fn renku_mc_query_desktop_metrics(out: *mut McDesktopMetrics) -> i32;
         pub fn renku_mc_workspace_layout(
             out_cols: *mut i32,
@@ -103,7 +105,7 @@ mod ffi {
             out_current: *mut i32,
         ) -> i32;
         pub fn renku_mc_activate_workspace(index: i32) -> i32;
-        pub fn renku_mc_sync_workspace_mode(from_ws: i32, to_ws: i32) -> i32;
+        pub fn renku_mc_sync_workspace_mode(from_ws: i32, to_ws: i32, make_default: u8) -> i32;
         pub fn renku_mc_set_deskbar_hidden(hidden: u8) -> i32;
         pub fn renku_mc_run_native_workspace_slide(
             from_ws: i32,
@@ -172,10 +174,11 @@ mod ffi {
             forbidden_mods: u32,
         ) -> i32;
         pub fn renku_mc_install_ipc_filter() -> i32;
+        pub fn renku_mc_uninstall_ipc_filter();
         pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
         pub fn renku_mc_poll_dismiss() -> i32;
         pub fn renku_mc_is_team_mission_control(team: i32) -> i32;
-        pub fn renku_mc_send_dismiss_to_running() -> i32;
+        pub fn renku_mc_send_dismiss_to_running(team_hint: i32) -> i32;
         pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
         pub fn renku_mc_has_native_workspace_transition() -> i32;
         pub fn renku_mc_bounce_workspace_edge(dx: i32, dy: i32) -> i32;
@@ -276,13 +279,48 @@ pub fn activate_workspace(index: usize) -> bool {
     }
 }
 
-/// Ensures `to_ws` matches `from_ws`'s display mode before activation so
-/// switching workspaces never triggers a hardware display modeset flash.
+/// RAII guard that holds a single process-lifetime CLI `BApplication` across
+/// multi-step CLI commands like `--snap` (preventing sequential double
+/// `BApplication` construction, MC-H4).
+pub struct CliAppGuard {
+    _private: (),
+}
+
+impl CliAppGuard {
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            let _ = ffi::renku_mc_cli_app_begin();
+        }
+        Self { _private: () }
+    }
+}
+
+impl Default for CliAppGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CliAppGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            ffi::renku_mc_cli_app_end();
+        }
+    }
+}
+
+/// Ensures `to_ws` matches `from_ws`'s display mode before activation without
+/// clobbering the user's persisted per-workspace resolution on disk (`make_default = false`).
 pub fn sync_workspace_mode(from_ws: usize, to_ws: usize) -> bool {
     #[cfg(target_os = "haiku")]
     {
         // SAFETY: bounds checked in C++.
-        return unsafe { ffi::renku_mc_sync_workspace_mode(from_ws as i32, to_ws as i32) } == 0;
+        return unsafe {
+            ffi::renku_mc_sync_workspace_mode(from_ws as i32, to_ws as i32, 0)
+        } == 0;
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -448,13 +486,18 @@ pub fn capture_window_preview(token: i32, max_w: u32, max_h: u32) -> Option<Prev
             )
         };
         if rc == 0 && out_w > 0 && out_h > 0 {
-            let len = (out_w as usize) * (out_h as usize) * 4;
-            bgra.truncate(len);
-            return Some(PreviewImage {
-                width: out_w as u32,
-                height: out_h as u32,
-                bgra,
-            });
+            if let Some(len) = (out_w as usize)
+                .checked_mul(out_h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n <= bgra.len())
+            {
+                bgra.truncate(len);
+                return Some(PreviewImage {
+                    width: out_w as u32,
+                    height: out_h as u32,
+                    bgra,
+                });
+            }
         }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -687,6 +730,16 @@ pub fn install_ipc_filter() {
     }
 }
 
+pub fn uninstall_ipc_filter() {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: removes and deletes filter while `be_app` is still alive.
+        unsafe {
+            ffi::renku_mc_uninstall_ipc_filter();
+        }
+    }
+}
+
 pub fn poll_workspace_switch_ipc() -> Option<(i32, i32)> {
     #[cfg(target_os = "haiku")]
     {
@@ -712,14 +765,15 @@ pub fn poll_dismiss_ipc() -> bool {
     }
 }
 
-pub fn send_dismiss_to_running() -> bool {
+pub fn send_dismiss_to_running(team_hint: Option<i32>) -> bool {
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: sends BMessage('MCtg') via BMessenger to another running team.
-        return unsafe { ffi::renku_mc_send_dismiss_to_running() } != 0;
+        // SAFETY: sends BMessage('MCtg') via BMessenger to verified Exposé team.
+        return unsafe { ffi::renku_mc_send_dismiss_to_running(team_hint.unwrap_or(-1)) } != 0;
     }
     #[cfg(not(target_os = "haiku"))]
     {
+        let _ = team_hint;
         false
     }
 }
@@ -783,13 +837,18 @@ pub fn capture_screen_scaled(max_w: u32, max_h: u32) -> Option<PreviewImage> {
             )
         };
         if rc == 0 && out_w > 0 && out_h > 0 {
-            let len = (out_w as usize) * (out_h as usize) * 4;
-            bgra.truncate(len);
-            return Some(PreviewImage {
-                width: out_w as u32,
-                height: out_h as u32,
-                bgra,
-            });
+            if let Some(len) = (out_w as usize)
+                .checked_mul(out_h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n <= bgra.len())
+            {
+                bgra.truncate(len);
+                return Some(PreviewImage {
+                    width: out_w as u32,
+                    height: out_h as u32,
+                    bgra,
+                });
+            }
         }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -805,10 +864,23 @@ pub fn is_team_mission_control(team: i32) -> bool {
         // SAFETY: pure read-only BRoster team signature check.
         unsafe { ffi::renku_mc_is_team_mission_control(team) != 0 }
     }
-    #[cfg(not(target_os = "haiku"))]
+    #[cfg(all(not(target_os = "haiku"), target_os = "linux"))]
+    {
+        if team <= 10 {
+            return false;
+        }
+        std::fs::read_to_string(format!("/proc/{team}/comm"))
+            .map(|c| {
+                let name = c.trim();
+                name.eq_ignore_ascii_case("renku-mission-control")
+                    || name.eq_ignore_ascii_case("RenkuMissionControl")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(all(not(target_os = "haiku"), not(target_os = "linux")))]
     {
         let _ = team;
-        true
+        false
     }
 }
 

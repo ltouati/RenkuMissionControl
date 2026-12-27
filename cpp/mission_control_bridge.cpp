@@ -3,6 +3,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <DataIO.h>
 #include <Deskbar.h>
 #include <Entry.h>
 #include <File.h>
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,7 +32,10 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
+#include <new>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -82,17 +87,32 @@ extern status_t keep_window_previews(bool keep);
 
 namespace {
 
+static constexpr int32 kMaxScreenDim = 16384;
+
 struct ScopedBApp {
 	BApplication* owned = nullptr;
-	explicit ScopedBApp(const char* sig) {
+	explicit ScopedBApp(const char* sig)
+	{
 		if (be_app == nullptr) {
-			owned = new BApplication(sig);
+			BApplication* app = new (std::nothrow) BApplication(sig);
+			if (app != nullptr && app->InitCheck() == B_OK) {
+				owned = app;
+			} else {
+				delete app;
+			}
 		}
 	}
-	~ScopedBApp() {
+	ScopedBApp(const ScopedBApp&) = delete;
+	ScopedBApp& operator=(const ScopedBApp&) = delete;
+	~ScopedBApp()
+	{
 		delete owned;
 	}
 };
+
+static std::mutex gCliAppMutex;
+static BApplication* gCliApp = nullptr;
+static int32_t gCliAppRefCount = 0;
 
 static bool
 is_ignored_team(team_id team, team_id selfTeam, char* outAppName, size_t appNameCap)
@@ -110,14 +130,14 @@ is_ignored_team(team_id team, team_id selfTeam, char* outAppName, size_t appName
 	if (std::strcmp(info.signature, "application/x-vnd.Be-TSKB") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-Deskbar") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-MissionControl") == 0
+		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-MissionControl-Slide") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-ControlCenter") == 0
 		|| std::strcmp(info.signature, "application/x-vnd.RenkuOS-NotificationCenter") == 0) {
 		return true;
 	}
 
-	if (outAppName != nullptr && appNameCap > 0) {
-		std::strncpy(outAppName, info.ref.name, appNameCap - 1);
-		outAppName[appNameCap - 1] = '\0';
+	if (outAppName != nullptr && appNameCap > 0 && info.ref.name != nullptr) {
+		strlcpy(outAppName, info.ref.name, appNameCap);
 	}
 	return false;
 }
@@ -156,7 +176,8 @@ static const uint32 kMsgSetDeskbarSlideHidden = 'RShd';
 static std::mutex gIpcMutex;
 static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
 static std::atomic<bool> gPendingDismiss{false};
-static bool gIpcFilterInstalled = false;
+static BMessageFilter* gIpcFilter = nullptr;
+static std::atomic<uint64_t> gShortcutTmpSeq{1};
 
 class MissionControlIpcFilter : public BMessageFilter {
 public:
@@ -191,39 +212,36 @@ public:
 static BounceWorkspaceEdgeFn
 resolve_bounce_workspace_edge()
 {
-	static bool lookedUp = false;
+	static std::once_flag once;
 	static BounceWorkspaceEdgeFn fn = nullptr;
-	if (!lookedUp) {
-		lookedUp = true;
+	std::call_once(once, []() {
 		fn = reinterpret_cast<BounceWorkspaceEdgeFn>(
 			dlsym(RTLD_DEFAULT, "_ZN8BPrivate21bounce_workspace_edgeEii"));
-	}
+	});
 	return fn;
 }
 
 static SetWindowWorkspacesFn
 resolve_set_window_workspaces()
 {
-	static bool lookedUp = false;
+	static std::once_flag once;
 	static SetWindowWorkspacesFn fn = nullptr;
-	if (!lookedUp) {
-		lookedUp = true;
+	std::call_once(once, []() {
 		fn = reinterpret_cast<SetWindowWorkspacesFn>(
 			dlsym(RTLD_DEFAULT, "_ZN8BPrivate21set_window_workspacesEij"));
-	}
+	});
 	return fn;
 }
 
 static SnapWindowFn
 resolve_snap_window()
 {
-	static bool lookedUp = false;
+	static std::once_flag once;
 	static SnapWindowFn fn = nullptr;
-	if (!lookedUp) {
-		lookedUp = true;
+	std::call_once(once, []() {
 		fn = reinterpret_cast<SnapWindowFn>(
 			dlsym(RTLD_DEFAULT, "_ZN8BPrivate11snap_windowEi5BRect"));
-	}
+	});
 	return fn;
 }
 
@@ -341,6 +359,40 @@ query_deskbar_frame_bounded(BRect* outFrame)
 }
 
 int32_t
+renku_mc_cli_app_begin(void)
+{
+	std::lock_guard<std::mutex> lock(gCliAppMutex);
+	if (gCliAppRefCount > 0) {
+		gCliAppRefCount++;
+		return 0;
+	}
+	if (be_app == nullptr) {
+		BApplication* app = new (std::nothrow) BApplication(
+			"application/x-vnd.RenkuOS-MissionControl-CLI");
+		if (app == nullptr || app->InitCheck() != B_OK) {
+			delete app;
+			return -1;
+		}
+		gCliApp = app;
+	}
+	gCliAppRefCount = 1;
+	return 0;
+}
+
+void
+renku_mc_cli_app_end(void)
+{
+	std::lock_guard<std::mutex> lock(gCliAppMutex);
+	if (gCliAppRefCount <= 0)
+		return;
+	gCliAppRefCount--;
+	if (gCliAppRefCount == 0) {
+		delete gCliApp;
+		gCliApp = nullptr;
+	}
+}
+
+int32_t
 renku_mc_query_desktop_metrics(McDesktopMetrics* out)
 {
 	if (out == nullptr)
@@ -392,7 +444,7 @@ renku_mc_workspace_layout(int32_t* out_cols, int32_t* out_rows, int32_t* out_cur
 }
 
 int32_t
-renku_mc_sync_workspace_mode(int32_t from_ws, int32_t to_ws)
+renku_mc_sync_workspace_mode(int32_t from_ws, int32_t to_ws, uint8_t make_default)
 {
 	if (from_ws < 0 || from_ws >= 32 || to_ws < 0 || to_ws >= 32 || from_ws == to_ws)
 		return 0;
@@ -409,10 +461,13 @@ renku_mc_sync_workspace_mode(int32_t from_ws, int32_t to_ws)
 	if (screen.GetMode(static_cast<uint32>(to_ws), &dstMode) == B_OK) {
 		needsSync = (dstMode.virtual_width != curMode.virtual_width
 			|| dstMode.virtual_height != curMode.virtual_height
-			|| dstMode.space != curMode.space);
+			|| dstMode.space != curMode.space
+			|| dstMode.timing.pixel_clock != curMode.timing.pixel_clock
+			|| dstMode.timing.h_display != curMode.timing.h_display
+			|| dstMode.timing.v_display != curMode.timing.v_display);
 	}
 	if (needsSync) {
-		if (screen.SetMode(static_cast<uint32>(to_ws), &curMode, true) != B_OK)
+		if (screen.SetMode(static_cast<uint32>(to_ws), &curMode, make_default != 0) != B_OK)
 			return -4;
 	}
 	return 0;
@@ -432,13 +487,19 @@ renku_mc_set_workspace_layout(int32_t cols, int32_t rows)
 {
 	if (cols < 1 || rows < 1 || cols > 32 || rows > 32 || cols * rows > 32)
 		return -1;
+	uint32 oldCols = 1, oldRows = 1;
+	BPrivate::get_workspaces_layout(&oldCols, &oldRows);
+	int32 oldTotal = static_cast<int32>(oldCols * oldRows);
 	int32 curWs = current_workspace();
 	BPrivate::set_workspaces_layout(static_cast<uint32>(cols),
 		static_cast<uint32>(rows));
 	int32 total = cols * rows;
 	for (int32 ws = 0; ws < total; ++ws) {
-		if (ws != curWs)
-			renku_mc_sync_workspace_mode(curWs, ws);
+		if (ws != curWs) {
+			// Persist default mode only for newly created workspaces (MC-H5)
+			uint8_t persist = (ws >= oldTotal) ? 1 : 0;
+			renku_mc_sync_workspace_mode(curWs, ws, persist);
+		}
 	}
 	return 0;
 }
@@ -527,39 +588,42 @@ capture_window_preview_into(BBitmap& bitmap, int32_t token, int32_t max_w,
 	int32_t max_h, uint8_t* out_bgra, int32_t out_cap, int32_t* out_w,
 	int32_t* out_h)
 {
-	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr)
+	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr
+		|| bitmap.BytesPerRow() <= 0 || bitmap.BitsLength() <= 0) {
 		return -2;
+	}
 
 	// Clear to fully transparent so the area beside Haiku's title tab is clean.
-	std::memset(bitmap.Bits(), 0, bitmap.BitsLength());
+	std::memset(bitmap.Bits(), 0, static_cast<size_t>(bitmap.BitsLength()));
 
 	BRect used;
 	status_t st = BPrivate::get_window_preview(token, &bitmap,
 		BPrivate::WINDOW_PREVIEW_FIT | BPrivate::WINDOW_PREVIEW_DECORATOR, &used);
-	if (st != B_OK || !used.IsValid())
+	if (st != B_OK || !used.IsValid()
+		|| !std::isfinite(used.left) || !std::isfinite(used.top)
+		|| !std::isfinite(used.right) || !std::isfinite(used.bottom)) {
 		return -3;
+	}
 
-	int32 uw = static_cast<int32>(std::ceil(used.right)) + 1;
-	int32 uh = static_cast<int32>(std::ceil(used.bottom)) + 1;
-	if (uw < 1)
-		uw = 1;
-	if (uh < 1)
-		uh = 1;
-	if (uw > max_w)
-		uw = max_w;
-	if (uh > max_h)
-		uh = max_h;
+	int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, max_w);
+	int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, max_h);
 
-	int64_t needed = static_cast<int64_t>(uw) * static_cast<int64_t>(uh) * 4;
-	if (needed > out_cap)
+	uint64_t needed = static_cast<uint64_t>(uw) * static_cast<uint64_t>(uh) * 4ULL;
+	if (needed == 0 || needed > static_cast<uint64_t>(out_cap))
 		return -4;
 
+	uint64_t bpr = static_cast<uint64_t>(bitmap.BytesPerRow());
+	uint64_t rowBytes = static_cast<uint64_t>(uw) * 4ULL;
+	if (rowBytes > bpr
+		|| static_cast<uint64_t>(uh) * bpr > static_cast<uint64_t>(bitmap.BitsLength())) {
+		return -5;
+	}
+
 	const uint8_t* src = static_cast<const uint8_t*>(bitmap.Bits());
-	int32 bpr = bitmap.BytesPerRow();
 	for (int32 y = 0; y < uh; y++) {
-		std::memcpy(out_bgra + static_cast<size_t>(y) * uw * 4,
-			src + static_cast<size_t>(y) * bpr,
-			static_cast<size_t>(uw) * 4);
+		std::memcpy(out_bgra + static_cast<size_t>(y) * static_cast<size_t>(rowBytes),
+			src + static_cast<size_t>(y) * static_cast<size_t>(bpr),
+			static_cast<size_t>(rowBytes));
 	}
 
 	*out_w = uw;
@@ -661,19 +725,27 @@ renku_mc_load_team_icon_bgra(int32_t team, int32_t dim, uint8_t* out_bgra,
 
 	BBitmap icon(BRect(0, 0, static_cast<float>(dim - 1),
 		static_cast<float>(dim - 1)), B_RGBA32);
-	if (icon.InitCheck() != B_OK || icon.Bits() == nullptr)
+	if (icon.InitCheck() != B_OK || icon.Bits() == nullptr
+		|| icon.BytesPerRow() <= 0 || icon.BitsLength() <= 0) {
 		return -3;
+	}
 
-	std::memset(icon.Bits(), 0, icon.BitsLength());
+	std::memset(icon.Bits(), 0, static_cast<size_t>(icon.BitsLength()));
 	if (BNodeInfo::GetTrackerIcon(&info.ref, &icon, static_cast<icon_size>(dim)) != B_OK)
 		return -4;
 
+	uint64_t rowBytes = static_cast<uint64_t>(dim) * 4ULL;
+	uint64_t bpr = static_cast<uint64_t>(icon.BytesPerRow());
+	if (rowBytes > bpr
+		|| static_cast<uint64_t>(dim) * bpr > static_cast<uint64_t>(icon.BitsLength())) {
+		return -5;
+	}
+
 	const uint8_t* src = static_cast<const uint8_t*>(icon.Bits());
-	int32 bpr = icon.BytesPerRow();
 	for (int32 y = 0; y < dim; y++) {
-		std::memcpy(out_bgra + static_cast<size_t>(y) * dim * 4,
-			src + static_cast<size_t>(y) * bpr,
-			static_cast<size_t>(dim) * 4);
+		std::memcpy(out_bgra + static_cast<size_t>(y) * static_cast<size_t>(rowBytes),
+			src + static_cast<size_t>(y) * static_cast<size_t>(bpr),
+			static_cast<size_t>(rowBytes));
 	}
 	return 0;
 }
@@ -758,11 +830,25 @@ renku_mc_install_global_shortcut(const char* settings_path,
 		return -1;
 	}
 
+	// Fail closed on read/unflatten errors so a transient error or corrupt
+	// file never silently wipes all existing user global shortcuts (MC-H2).
 	BMessage existing;
 	{
-		BFile readFile(settings_path, B_READ_ONLY);
-		if (readFile.InitCheck() == B_OK)
-			existing.Unflatten(&readFile);
+		BEntry entry(settings_path, true);
+		if (entry.InitCheck() != B_OK)
+			return -5;
+		if (entry.Exists()) {
+			if (!entry.IsFile())
+				return -5;
+			BFile readFile(&entry, B_READ_ONLY);
+			if (readFile.InitCheck() != B_OK)
+				return -5;
+			off_t fileSize = 0;
+			if (readFile.GetSize(&fileSize) != B_OK)
+				return -5;
+			if (fileSize > 0 && existing.Unflatten(&readFile) != B_OK)
+				return -6;
+		}
 	}
 
 	BMessage updated;
@@ -803,17 +889,49 @@ renku_mc_install_global_shortcut(const char* settings_path,
 
 	updated.AddMessage("spec", &newSpec);
 
-	BString tmpPath(settings_path);
-	tmpPath << ".tmp." << static_cast<int>(getpid());
-	{
-		BFile writeFile(tmpPath.String(),
-			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-		if (writeFile.InitCheck() != B_OK)
+	BMallocIO flatBuf;
+	if (updated.Flatten(&flatBuf) != B_OK || flatBuf.Buffer() == nullptr)
+		return -3;
+	const uint8_t* bytes = static_cast<const uint8_t*>(flatBuf.Buffer());
+	size_t total = flatBuf.BufferLength();
+
+	BString tmpPath;
+	int fd = -1;
+	for (int attempt = 0; attempt < 16; ++attempt) {
+		uint64_t seq = gShortcutTmpSeq.fetch_add(1, std::memory_order_relaxed);
+		tmpPath.SetToFormat("%s.tmp.%d.%llu", settings_path,
+			static_cast<int>(getpid()),
+			static_cast<unsigned long long>(seq));
+		fd = open(tmpPath.String(),
+			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
 			return -2;
-		if (updated.Flatten(&writeFile) != B_OK) {
-			unlink(tmpPath.String());
-			return -3;
+	}
+	if (fd < 0)
+		return -2;
+
+	size_t written = 0;
+	bool ok = true;
+	while (written < total) {
+		ssize_t n = write(fd, bytes + written, total - written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			ok = false;
+			break;
 		}
+		written += static_cast<size_t>(n);
+	}
+	if (ok && fsync(fd) != 0)
+		ok = false;
+	if (close(fd) != 0)
+		ok = false;
+
+	if (!ok) {
+		unlink(tmpPath.String());
+		return -3;
 	}
 	if (rename(tmpPath.String(), settings_path) != 0) {
 		unlink(tmpPath.String());
@@ -827,16 +945,43 @@ renku_mc_install_ipc_filter(void)
 {
 	if (be_app == nullptr)
 		return -1;
-	std::lock_guard<std::mutex> lock(gIpcMutex);
-	if (gIpcFilterInstalled)
-		return 0;
-	if (be_app->Lock()) {
-		be_app->AddCommonFilter(new MissionControlIpcFilter());
-		be_app->Unlock();
-		gIpcFilterInstalled = true;
-		return 0;
+	// Lock hierarchy: always lock be_app BEFORE gIpcMutex (never inverted).
+	if (!be_app->Lock())
+		return -2;
+	int32_t rc = 0;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		if (gIpcFilter == nullptr) {
+			gIpcFilter = new (std::nothrow) MissionControlIpcFilter();
+			if (gIpcFilter != nullptr) {
+				be_app->AddCommonFilter(gIpcFilter);
+			} else {
+				rc = -3;
+			}
+		}
 	}
-	return -2;
+	be_app->Unlock();
+	return rc;
+}
+
+void
+renku_mc_uninstall_ipc_filter(void)
+{
+	if (be_app == nullptr)
+		return;
+	if (!be_app->Lock())
+		return;
+	BMessageFilter* toDelete = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		if (gIpcFilter != nullptr) {
+			be_app->RemoveCommonFilter(gIpcFilter);
+			toDelete = gIpcFilter;
+			gIpcFilter = nullptr;
+		}
+	}
+	be_app->Unlock();
+	delete toDelete;
 }
 
 int32_t
@@ -872,7 +1017,7 @@ renku_mc_is_team_mission_control(int32_t team)
 }
 
 int32_t
-renku_mc_send_dismiss_to_running(void)
+renku_mc_send_dismiss_to_running(int32_t team_hint)
 {
 	// Do NOT construct a temporary ScopedBApp here: if dismissal fails and
 	// main() falls through to RenkuPlatform::new(), Haiku forbids creating a
@@ -885,6 +1030,16 @@ renku_mc_send_dismiss_to_running(void)
 	team_id selfTeam = -1;
 	if (get_thread_info(find_thread(nullptr), &ti) == B_OK)
 		selfTeam = ti.team;
+
+	if (team_hint > 10 && team_hint != selfTeam
+		&& renku_mc_is_team_mission_control(team_hint) != 0) {
+		BMessenger target(nullptr, static_cast<team_id>(team_hint));
+		if (target.IsValid()) {
+			BMessage msg(kMsgToggleDismiss);
+			if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
+				return 1;
+		}
+	}
 
 	BList teams;
 	be_roster->GetAppList("application/x-vnd.RenkuOS-MissionControl", &teams);
@@ -974,8 +1129,12 @@ renku_mc_capture_screen_scaled(int32_t max_w, int32_t max_h, uint8_t* out_bgra,
 
 	int32 sw = bmp->Bounds().IntegerWidth() + 1;
 	int32 sh = bmp->Bounds().IntegerHeight() + 1;
-	if (sw <= 0 || sh <= 0 || bmp->Bits() == nullptr
-		|| (bmp->ColorSpace() != B_RGB32 && bmp->ColorSpace() != B_RGBA32)) {
+	if (sw <= 0 || sh <= 0 || sw > kMaxScreenDim || sh > kMaxScreenDim
+		|| bmp->Bits() == nullptr || bmp->BytesPerRow() <= 0 || bmp->BitsLength() <= 0
+		|| (bmp->ColorSpace() != B_RGB32 && bmp->ColorSpace() != B_RGBA32)
+		|| static_cast<uint64_t>(sw) * 4ULL > static_cast<uint64_t>(bmp->BytesPerRow())
+		|| static_cast<uint64_t>(sh) * static_cast<uint64_t>(bmp->BytesPerRow())
+			> static_cast<uint64_t>(bmp->BitsLength())) {
 		delete bmp;
 		return -3;
 	}
@@ -1198,37 +1357,71 @@ renku_mc_set_deskbar_hidden(uint8_t hidden)
 
 namespace {
 
+static bool
+is_valid_32bpp_bitmap(const BBitmap* bmp, int32* outW, int32* outH)
+{
+	if (bmp == nullptr || bmp->InitCheck() != B_OK || bmp->Bits() == nullptr)
+		return false;
+	color_space cs = bmp->ColorSpace();
+	if (cs != B_RGB32 && cs != B_RGBA32)
+		return false;
+	int32 w = bmp->Bounds().IntegerWidth() + 1;
+	int32 h = bmp->Bounds().IntegerHeight() + 1;
+	if (w <= 0 || h <= 0 || w > kMaxScreenDim || h > kMaxScreenDim)
+		return false;
+	int32 bpr = bmp->BytesPerRow();
+	int32 blen = bmp->BitsLength();
+	if (bpr <= 0 || blen <= 0)
+		return false;
+	if (static_cast<uint64_t>(w) * 4ULL > static_cast<uint64_t>(bpr))
+		return false;
+	if (static_cast<uint64_t>(h) * static_cast<uint64_t>(bpr) > static_cast<uint64_t>(blen))
+		return false;
+	if (outW != nullptr)
+		*outW = w;
+	if (outH != nullptr)
+		*outH = h;
+	return true;
+}
+
+static bool
+clip_blit_rects(int64_t sw, int64_t sh, int64_t dw, int64_t dh,
+	int64_t& sx, int64_t& sy, int64_t& dx, int64_t& dy,
+	int64_t& cw, int64_t& ch)
+{
+	if (cw <= 0 || ch <= 0)
+		return false;
+	if (sx < 0) { dx -= sx; cw += sx; sx = 0; }
+	if (sy < 0) { dy -= sy; ch += sy; sy = 0; }
+	if (dx < 0) { sx -= dx; cw += dx; dx = 0; }
+	if (dy < 0) { sy -= dy; ch += dy; dy = 0; }
+	if (cw <= 0 || ch <= 0 || sx >= sw || sy >= sh || dx >= dw || dy >= dh)
+		return false;
+	cw = std::min(cw, std::min(sw - sx, dw - dx));
+	ch = std::min(ch, std::min(sh - sy, dh - dy));
+	return cw > 0 && ch > 0;
+}
+
 static void
 blit_bitmap_rect(const BBitmap* src, int32 srcX, int32 srcY, BBitmap* dst,
 	int32 dstX, int32 dstY, int32 copyW, int32 copyH)
 {
-	if (src == nullptr || dst == nullptr || copyW <= 0 || copyH <= 0)
+	int32 sw = 0, sh = 0, dw = 0, dh = 0;
+	if (!is_valid_32bpp_bitmap(src, &sw, &sh) || !is_valid_32bpp_bitmap(dst, &dw, &dh))
 		return;
-	int32 sw = src->Bounds().IntegerWidth() + 1;
-	int32 sh = src->Bounds().IntegerHeight() + 1;
-	int32 dw = dst->Bounds().IntegerWidth() + 1;
-	int32 dh = dst->Bounds().IntegerHeight() + 1;
-
-	if (srcX < 0) { dstX -= srcX; copyW += srcX; srcX = 0; }
-	if (srcY < 0) { dstY -= srcY; copyH += srcY; srcY = 0; }
-	if (dstX < 0) { srcX -= dstX; copyW += dstX; dstX = 0; }
-	if (dstY < 0) { srcY -= dstY; copyH += dstY; dstY = 0; }
-	if (srcX + copyW > sw) copyW = sw - srcX;
-	if (srcY + copyH > sh) copyH = sh - srcY;
-	if (dstX + copyW > dw) copyW = dw - dstX;
-	if (dstY + copyH > dh) copyH = dh - dstY;
-	if (copyW <= 0 || copyH <= 0)
+	int64_t sx = srcX, sy = srcY, dx = dstX, dy = dstY, cw = copyW, ch = copyH;
+	if (!clip_blit_rects(sw, sh, dw, dh, sx, sy, dx, dy, cw, ch))
 		return;
 
 	const uint8_t* sbase = static_cast<const uint8_t*>(src->Bits());
 	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
-	int32 sbpr = src->BytesPerRow();
-	int32 dbpr = dst->BytesPerRow();
-	size_t rowBytes = static_cast<size_t>(copyW) * 4;
-	for (int32 y = 0; y < copyH; ++y) {
+	size_t sbpr = static_cast<size_t>(src->BytesPerRow());
+	size_t dbpr = static_cast<size_t>(dst->BytesPerRow());
+	size_t rowBytes = static_cast<size_t>(cw) * 4u;
+	for (int64_t y = 0; y < ch; ++y) {
 		std::memcpy(
-			dbase + static_cast<size_t>(dstY + y) * dbpr + static_cast<size_t>(dstX) * 4,
-			sbase + static_cast<size_t>(srcY + y) * sbpr + static_cast<size_t>(srcX) * 4,
+			dbase + static_cast<size_t>(dy + y) * dbpr + static_cast<size_t>(dx) * 4u,
+			sbase + static_cast<size_t>(sy + y) * sbpr + static_cast<size_t>(sx) * 4u,
 			rowBytes);
 	}
 }
@@ -1237,34 +1430,23 @@ static void
 blend_rgba_onto_rgb32(const BBitmap* src, int32 srcX, int32 srcY, BBitmap* dst,
 	int32 dstX, int32 dstY, int32 copyW, int32 copyH)
 {
-	if (src == nullptr || dst == nullptr || copyW <= 0 || copyH <= 0)
+	int32 sw = 0, sh = 0, dw = 0, dh = 0;
+	if (!is_valid_32bpp_bitmap(src, &sw, &sh) || !is_valid_32bpp_bitmap(dst, &dw, &dh))
 		return;
-	int32 sw = src->Bounds().IntegerWidth() + 1;
-	int32 sh = src->Bounds().IntegerHeight() + 1;
-	int32 dw = dst->Bounds().IntegerWidth() + 1;
-	int32 dh = dst->Bounds().IntegerHeight() + 1;
-
-	if (srcX < 0) { dstX -= srcX; copyW += srcX; srcX = 0; }
-	if (srcY < 0) { dstY -= srcY; copyH += srcY; srcY = 0; }
-	if (dstX < 0) { srcX -= dstX; copyW += dstX; dstX = 0; }
-	if (dstY < 0) { srcY -= dstY; copyH += dstY; dstY = 0; }
-	if (srcX + copyW > sw) copyW = sw - srcX;
-	if (srcY + copyH > sh) copyH = sh - srcY;
-	if (dstX + copyW > dw) copyW = dw - dstX;
-	if (dstY + copyH > dh) copyH = dh - dstY;
-	if (copyW <= 0 || copyH <= 0)
+	int64_t sx = srcX, sy = srcY, dx = dstX, dy = dstY, cw = copyW, ch = copyH;
+	if (!clip_blit_rects(sw, sh, dw, dh, sx, sy, dx, dy, cw, ch))
 		return;
 
 	const uint8_t* sbase = static_cast<const uint8_t*>(src->Bits());
 	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
-	int32 sbpr = src->BytesPerRow();
-	int32 dbpr = dst->BytesPerRow();
-	for (int32 y = 0; y < copyH; ++y) {
-		const uint8_t* sp = sbase + static_cast<size_t>(srcY + y) * sbpr
-			+ static_cast<size_t>(srcX) * 4;
-		uint8_t* dp = dbase + static_cast<size_t>(dstY + y) * dbpr
-			+ static_cast<size_t>(dstX) * 4;
-		for (int32 x = 0; x < copyW; ++x) {
+	size_t sbpr = static_cast<size_t>(src->BytesPerRow());
+	size_t dbpr = static_cast<size_t>(dst->BytesPerRow());
+	for (int64_t y = 0; y < ch; ++y) {
+		const uint8_t* sp = sbase + static_cast<size_t>(sy + y) * sbpr
+			+ static_cast<size_t>(sx) * 4u;
+		uint8_t* dp = dbase + static_cast<size_t>(dy + y) * dbpr
+			+ static_cast<size_t>(dx) * 4u;
+		for (int64_t x = 0; x < cw; ++x) {
 			uint32_t a = sp[3];
 			if (a == 255) {
 				dp[0] = sp[0];
@@ -1287,23 +1469,25 @@ blend_rgba_onto_rgb32(const BBitmap* src, int32 srcX, int32 srcY, BBitmap* dst,
 static void
 fill_bitmap_rect(BBitmap* dst, int32 x, int32 y, int32 w, int32 h, uint32_t bgraPixel)
 {
-	if (dst == nullptr || w <= 0 || h <= 0)
+	int32 dw = 0, dh = 0;
+	if (!is_valid_32bpp_bitmap(dst, &dw, &dh) || w <= 0 || h <= 0)
 		return;
-	int32 dw = dst->Bounds().IntegerWidth() + 1;
-	int32 dh = dst->Bounds().IntegerHeight() + 1;
-	if (x < 0) { w += x; x = 0; }
-	if (y < 0) { h += y; y = 0; }
-	if (x + w > dw) w = dw - x;
-	if (y + h > dh) h = dh - y;
-	if (w <= 0 || h <= 0)
+	int64_t rx = x, ry = y, rw = w, rh = h;
+	if (rx < 0) { rw += rx; rx = 0; }
+	if (ry < 0) { rh += ry; ry = 0; }
+	if (rw <= 0 || rh <= 0 || rx >= dw || ry >= dh)
+		return;
+	rw = std::min(rw, static_cast<int64_t>(dw) - rx);
+	rh = std::min(rh, static_cast<int64_t>(dh) - ry);
+	if (rw <= 0 || rh <= 0)
 		return;
 
 	uint8_t* dbase = static_cast<uint8_t*>(dst->Bits());
-	int32 dbpr = dst->BytesPerRow();
-	for (int32 row = 0; row < h; ++row) {
+	size_t dbpr = static_cast<size_t>(dst->BytesPerRow());
+	for (int64_t row = 0; row < rh; ++row) {
 		uint32_t* p = reinterpret_cast<uint32_t*>(
-			dbase + static_cast<size_t>(y + row) * dbpr + static_cast<size_t>(x) * 4);
-		for (int32 col = 0; col < w; ++col)
+			dbase + static_cast<size_t>(ry + row) * dbpr + static_cast<size_t>(rx) * 4u);
+		for (int64_t col = 0; col < rw; ++col)
 			p[col] = bgraPixel;
 	}
 }
@@ -1413,18 +1597,19 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 				break;
 			}
 		}
-		free(tokens);
 	}
+	free(tokens);
 	if (desktopToken >= 0) {
 		BBitmap deskBmp(BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
 			B_RGBA32);
 		if (deskBmp.InitCheck() == B_OK && deskBmp.Bits() != nullptr) {
-			std::memset(deskBmp.Bits(), 0, deskBmp.BitsLength());
+			std::memset(deskBmp.Bits(), 0, static_cast<size_t>(deskBmp.BitsLength()));
 			BRect used;
 			if (BPrivate::get_window_preview(desktopToken, &deskBmp,
-					BPrivate::WINDOW_PREVIEW_FIT, &used) == B_OK && used.IsValid()) {
-				int32 uw = std::min<int32>(sw, static_cast<int32>(std::ceil(used.right)) + 1);
-				int32 uh = std::min<int32>(sh, static_cast<int32>(std::ceil(used.bottom)) + 1);
+					BPrivate::WINDOW_PREVIEW_FIT, &used) == B_OK && used.IsValid()
+				&& std::isfinite(used.right) && std::isfinite(used.bottom)) {
+				int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, sw);
+				int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, sh);
 				blend_rgba_onto_rgb32(&deskBmp, 0, 0, bmp, 0, 0, uw, uh);
 			}
 		}
@@ -1436,21 +1621,24 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 	int32 count = renku_mc_list_windows(ws, wins, 64);
 	for (int32 i = count - 1; i >= 0; --i) {
 		const McWindowInfo& w = wins[i];
-		if (w.is_minimized != 0)
+		if (w.is_minimized != 0 || !std::isfinite(w.frame_w) || !std::isfinite(w.frame_h)
+			|| !std::isfinite(w.frame_x) || !std::isfinite(w.frame_y)) {
 			continue;
+		}
 		int32 ww = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_w)), 16, sw);
 		int32 wh = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_h)), 16, sh);
 		BBitmap winBmp(BRect(0, 0, static_cast<float>(ww - 1), static_cast<float>(wh - 1)),
 			B_RGBA32);
 		if (winBmp.InitCheck() != B_OK || winBmp.Bits() == nullptr)
 			continue;
-		std::memset(winBmp.Bits(), 0, winBmp.BitsLength());
+		std::memset(winBmp.Bits(), 0, static_cast<size_t>(winBmp.BitsLength()));
 		BRect used;
 		if (BPrivate::get_window_preview(w.token, &winBmp,
 				BPrivate::WINDOW_PREVIEW_FIT | BPrivate::WINDOW_PREVIEW_DECORATOR,
-				&used) == B_OK && used.IsValid()) {
-			int32 uw = std::min<int32>(ww, static_cast<int32>(std::ceil(used.right)) + 1);
-			int32 uh = std::min<int32>(wh, static_cast<int32>(std::ceil(used.bottom)) + 1);
+				&used) == B_OK && used.IsValid()
+			&& std::isfinite(used.right) && std::isfinite(used.bottom)) {
+			int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, ww);
+			int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, wh);
 			blend_rgba_onto_rgb32(&winBmp, 0, 0, bmp,
 				static_cast<int32>(std::round(w.frame_x)),
 				static_cast<int32>(std::round(w.frame_y)), uw, uh);
@@ -1458,6 +1646,22 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 	}
 	return bmp;
 }
+
+struct ScopedKeepPreviews {
+	bool active = false;
+	void Enable()
+	{
+		if (!active && be_app != nullptr) {
+			BPrivate::keep_window_previews(true);
+			active = true;
+		}
+	}
+	~ScopedKeepPreviews()
+	{
+		if (active && be_app != nullptr)
+			BPrivate::keep_window_previews(false);
+	}
+};
 
 class NativeSlideView : public BView {
 public:
@@ -1470,6 +1674,20 @@ public:
 		fSignaledFirstDraw(false)
 	{
 		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	// Caller must hold parent BWindow lock.
+	void ClearFirstDrawSem()
+	{
+		fFirstDrawSem = -1;
+	}
+
+	// Caller must hold parent BWindow lock before quitting overlay window.
+	void DetachBuffers()
+	{
+		fBackBmp = nullptr;
+		fBackLock = nullptr;
+		fFirstDrawSem = -1;
 	}
 
 	void Draw(BRect updateRect) override
@@ -1495,11 +1713,13 @@ private:
 
 class NativeSlideWindow : public BWindow {
 public:
-	NativeSlideWindow(BRect frame, BBitmap* backBmp, BLocker* backLock, sem_id firstDrawSem)
+	NativeSlideWindow(BRect frame, BBitmap* backBmp, BLocker* backLock,
+		sem_id firstDrawSem, bool allowFocus)
 		:
 		BWindow(frame, "RenkuWorkspaceSlide", B_NO_BORDER_WINDOW_LOOK,
 			B_FLOATING_ALL_WINDOW_FEEL,
-			B_NOT_MOVABLE | B_NOT_RESIZABLE | B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK,
+			B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_CLOSABLE | B_WILL_ACCEPT_FIRST_CLICK
+				| (allowFocus ? 0u : B_AVOID_FOCUS),
 			B_ALL_WORKSPACES),
 		fCancelled(false)
 	{
@@ -1510,6 +1730,13 @@ public:
 
 	NativeSlideView* SlideView() const { return fView; }
 	bool WasCancelled() const { return fCancelled.load(std::memory_order_acquire); }
+
+	// Never self-delete while the slide driver owns and locks `overlay` (CRIT-06).
+	bool QuitRequested() override
+	{
+		fCancelled.store(true, std::memory_order_release);
+		return false;
+	}
 
 	void DispatchMessage(BMessage* message, BHandler* handler) override
 	{
@@ -1591,7 +1818,11 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	uint8_t is_dark, float preview_progress, uint8_t keep_open,
 	uint8_t reduce_motion, uint8_t force_overlay)
 {
-	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl");
+	// Dedicated signature so rapid Ctrl+Arrow presses never mis-route 'MCsw'
+	// or 'MCtg' to a transient slide helper process (MC-H3).
+	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-Slide");
+	if (be_app == nullptr)
+		return -1;
 
 	// Resolve real layout/current workspace if caller passed sentinel -2
 	int32 curWs = (from_ws >= 0) ? from_ws : current_workspace();
@@ -1633,10 +1864,12 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 		}
 	}
 
-	// 1. Sync target workspace display_mode BEFORE activating so we NEVER
-	//    trigger a hardware modeset / black screen flash!
-	if (dstWs >= 0)
-		renku_mc_sync_workspace_mode(curWs, dstWs);
+	// 1. Sync target workspace display_mode transiently (make_default = false,
+	//    never overwriting user's saved per-workspace resolution on disk, MC-H5).
+	if (dstWs >= 0 && renku_mc_sync_workspace_mode(curWs, dstWs, 0) != 0) {
+		activate_workspace(dstWs);
+		return 0;
+	}
 
 	// Delegate to native app_server compositor transition when available
 	if (force_overlay == 0 && keep_open == 0 && preview_progress < 0.0f
@@ -1669,7 +1902,8 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	screen.WaitForRetrace(25000);
 	snooze(10000);
 
-	// 3. Capture native 1:1 outgoing workspace framebuffer (WITHOUT Deskbar!).
+	// 3. Capture native 1:1 outgoing workspace framebuffer (WITHOUT Deskbar!),
+	//    converting non-32bpp modes safely to B_RGB32 (CRIT-07).
 	BBitmap* fromBmp = nullptr;
 	if (screen.GetBitmap(&fromBmp, false) != B_OK || fromBmp == nullptr
 		|| fromBmp->Bits() == nullptr) {
@@ -1681,12 +1915,39 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 
 	int32 sw = fromBmp->Bounds().IntegerWidth() + 1;
 	int32 sh = fromBmp->Bounds().IntegerHeight() + 1;
+	if (sw <= 0 || sh <= 0 || sw > kMaxScreenDim || sh > kMaxScreenDim) {
+		delete fromBmp;
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return -2;
+	}
+	if (fromBmp->ColorSpace() != B_RGB32 && fromBmp->ColorSpace() != B_RGBA32) {
+		BBitmap* conv = new (std::nothrow) BBitmap(
+			BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
+			B_RGB32);
+		if (conv == nullptr || conv->InitCheck() != B_OK
+			|| conv->ImportBits(fromBmp) != B_OK) {
+			delete conv;
+			delete fromBmp;
+			if (dstWs >= 0)
+				activate_workspace(dstWs);
+			return -2;
+		}
+		delete fromBmp;
+		fromBmp = conv;
+	}
+	if (!is_valid_32bpp_bitmap(fromBmp, &sw, &sh)) {
+		delete fromBmp;
+		if (dstWs >= 0)
+			activate_workspace(dstWs);
+		return -2;
+	}
 
 	// 4. Create offscreen double-buffer initialized with exact Frame-0 `fromBmp`.
 	BBitmap* backBmp = new (std::nothrow) BBitmap(
 		BRect(0, 0, static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
 		B_RGB32, true);
-	if (backBmp == nullptr || backBmp->InitCheck() != B_OK || backBmp->Bits() == nullptr) {
+	if (!is_valid_32bpp_bitmap(backBmp, nullptr, nullptr)) {
 		delete backBmp;
 		delete fromBmp;
 		if (dstWs >= 0)
@@ -1708,7 +1969,7 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	float offX = static_cast<float>(sw) + 64.0f;
 	NativeSlideWindow* overlay = new (std::nothrow) NativeSlideWindow(
 		BRect(offX, 0.0f, offX + static_cast<float>(sw - 1), static_cast<float>(sh - 1)),
-		backBmp, &backLock, firstDrawSem);
+		backBmp, &backLock, firstDrawSem, keep_open != 0);
 	if (overlay == nullptr || overlay->SlideView() == nullptr) {
 		if (firstDrawSem >= B_OK)
 			delete_sem(firstDrawSem);
@@ -1721,10 +1982,19 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	}
 	overlay->Show();
 	if (firstDrawSem >= B_OK) {
-		acquire_sem_etc(firstDrawSem, 1, B_RELATIVE_TIMEOUT, 200000);
-		delete_sem(firstDrawSem);
+		bigtime_t deadline = system_time() + 200000;
+		for (;;) {
+			bigtime_t remaining = deadline - system_time();
+			if (remaining <= 0)
+				break;
+			status_t st = acquire_sem_etc(firstDrawSem, 1, B_RELATIVE_TIMEOUT, remaining);
+			if (st != B_INTERRUPTED)
+				break;
+		}
 	}
 	if (overlay->Lock()) {
+		// Clear semaphore handle inside view BEFORE deleting kernel sem_id (MC-H1)
+		overlay->SlideView()->ClearFirstDrawSem();
 		if (backLock.Lock()) {
 			overlay->SlideView()->DrawBitmap(backBmp, B_ORIGIN);
 			overlay->SlideView()->Sync();
@@ -1734,14 +2004,19 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 		overlay->Sync();
 		overlay->Unlock();
 	}
+	if (firstDrawSem >= B_OK) {
+		delete_sem(firstDrawSem);
+		firstDrawSem = -1;
+	}
 	screen.WaitForRetrace(25000);
 
 	// 6. Switch to target workspace BEHIND the opaque pixel-identical overlay
 	//    and composite the incoming workspace 1:1 (WITHOUT Deskbar!).
+	ScopedKeepPreviews keepPreviewsGuard;
 	BBitmap* toBmp = nullptr;
 	bool bouncing = (dstWs < 0);
 	if (!bouncing) {
-		BPrivate::keep_window_previews(true);
+		keepPreviewsGuard.Enable();
 		activate_workspace(dstWs);
 		// Let newly activated workspace windows & Tracker Desktop flush buffers
 		snooze(45000);
@@ -1845,13 +2120,18 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 		}
 	}
 
-	// 7. Tear down overlay window BEFORE deleting bitmaps, then restore Deskbar!
-	thread_id winThread = overlay->Thread();
-	if (overlay->Lock())
+	// 7. Detach raw stack/heap pointers & join window thread (retrying EINTR)
+	//    BEFORE destroying bitmaps or stack-local BLocker (CRIT-06).
+	thread_id winThread = -1;
+	if (overlay->Lock()) {
+		winThread = overlay->Thread();
+		overlay->SlideView()->DetachBuffers();
 		overlay->Quit();
+	}
 	if (winThread >= 0) {
 		status_t dummy = 0;
-		wait_for_thread(winThread, &dummy);
+		while (wait_for_thread(winThread, &dummy) == B_INTERRUPTED) {
+		}
 	}
 	delete toBmp;
 	delete backBmp;

@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+use renku_kit::{read_bounded_file_nofollow, safe_locale_code};
 use std::collections::HashMap;
 use std::path::Path;
 
+const MAX_CATKEYS_BYTES: usize = 64 * 1024;
 const EN_CATKEYS: &str = include_str!("../data/locale/catalogs/en.catkeys");
 const FR_CATKEYS: &str = include_str!("../data/locale/catalogs/fr.catkeys");
 const DE_CATKEYS: &str = include_str!("../data/locale/catalogs/de.catkeys");
@@ -31,11 +33,7 @@ impl Catalog {
     }
 
     pub fn for_locale(locale: &str) -> Self {
-        let lang = locale
-            .split(['_', '.', '@', '-'])
-            .next()
-            .unwrap_or("en")
-            .to_ascii_lowercase();
+        let lang = safe_locale_code(locale);
         let builtin = match lang.as_str() {
             "fr" => FR_CATKEYS,
             "de" => DE_CATKEYS,
@@ -54,7 +52,7 @@ impl Catalog {
                 "/boot/home/config/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/{lang}.catkeys"
             ),
         ] {
-            if let Ok(text) = std::fs::read_to_string(Path::new(&disk_path)) {
+            if let Ok(text) = read_bounded_file_nofollow(Path::new(&disk_path), MAX_CATKEYS_BYTES) {
                 cat.entries.extend(Self::parse_catkeys(&text).entries);
             }
         }
@@ -124,5 +122,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn for_locale_rejects_path_traversal_and_sanitizes_locale() {
+        let cat = Catalog::for_locale("../../etc/passwd");
+        assert_eq!(cat.locale, "en");
+        let cat2 = Catalog::for_locale("fr_FR.UTF-8");
+        assert_eq!(cat2.locale, "fr");
     }
 }

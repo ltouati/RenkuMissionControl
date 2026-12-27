@@ -3,8 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-//! Live background window-preview refresh scheduling and pixel-change hashing
-//! for RenkuOS Mission Control.
+//! Live background window-preview refresh scheduling, pixel-change hashing,
+//! and channel-owned capture worker for RenkuOS Mission Control.
+
+use crate::bridge::{PreviewCaptureSession, PreviewImage};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
 /// Computes a fast, deterministic 64-bit FNV-1a content fingerprint over a
 /// captured BGRA preview buffer and its dimensions so unchanged windows avoid
@@ -99,9 +103,112 @@ impl LiveRefreshSchedule {
     }
 }
 
+/// Single changed window preview returned from `LiveRefreshWorker`.
+#[derive(Debug, Clone)]
+pub struct PreviewCaptureUpdate {
+    pub token: i32,
+    pub preview: PreviewImage,
+    pub hash: u64,
+}
+
+/// Dedicated background capture worker that exclusively owns its
+/// `PreviewCaptureSession` (`BBitmap*`) on a single joinable OS thread and
+/// communicates via bounded channels (zero `Arc<AtomicBool>` shared state).
+/// Calling `shutdown()` before `BApplication` exits guarantees the worker
+/// thread finishes and destroys its `BBitmap*` before `be_app` tears down
+/// (eliminating CRIT-08 shutdown UAF).
+pub struct LiveRefreshWorker {
+    cmd_tx: Option<mpsc::SyncSender<Vec<(i32, u64)>>>,
+    res_rx: mpsc::Receiver<Vec<PreviewCaptureUpdate>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl LiveRefreshWorker {
+    #[must_use]
+    pub fn spawn(max_w: u32, max_h: u32) -> Self {
+        let mut session = PreviewCaptureSession::new(max_w, max_h);
+        Self::spawn_with_capture(move |token| session.capture(token))
+    }
+
+    pub fn spawn_with_capture<F>(mut capture_fn: F) -> Self
+    where
+        F: FnMut(i32) -> Option<PreviewImage> + Send + 'static,
+    {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Vec<(i32, u64)>>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<Vec<PreviewCaptureUpdate>>(2);
+        let join = thread::Builder::new()
+            .name("renku-mc-live-refresh".to_string())
+            .spawn(move || {
+                while let Ok(batch) = cmd_rx.recv() {
+                    let mut changed = Vec::new();
+                    for (token, prev_hash) in batch {
+                        if let Some(cap) = capture_fn(token) {
+                            let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                            if hash != prev_hash {
+                                changed.push(PreviewCaptureUpdate {
+                                    token,
+                                    preview: cap,
+                                    hash,
+                                });
+                            }
+                        }
+                    }
+                    if !changed.is_empty() && res_tx.send(changed).is_err() {
+                        break;
+                    }
+                }
+                // `capture_fn` (and any owned PreviewCaptureSession) drops right
+                // here on the worker thread BEFORE `join()` returns!
+            })
+            .ok();
+
+        Self {
+            cmd_tx: if join.is_some() { Some(cmd_tx) } else { None },
+            res_rx,
+            join,
+        }
+    }
+
+    /// Submits a capture batch without blocking; silently coalesces if a batch
+    /// is already queued or in progress.
+    pub fn try_submit(&self, batch: Vec<(i32, u64)>) -> bool {
+        if batch.is_empty() {
+            return false;
+        }
+        self.cmd_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(batch).is_ok())
+    }
+
+    /// Drains all completed preview updates without blocking.
+    pub fn drain_updates(&self) -> Vec<PreviewCaptureUpdate> {
+        let mut all = Vec::new();
+        while let Ok(mut batch) = self.res_rx.try_recv() {
+            all.append(&mut batch);
+        }
+        all
+    }
+
+    /// Closes the command channel and synchronously joins the worker thread so
+    /// owned native `BBitmap` resources are released before `BApplication` exits.
+    pub fn shutdown(&mut self) {
+        self.cmd_tx.take();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LiveRefreshWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
     #[test]
     fn sampled_bgra_hash_detects_pixel_and_dimension_changes() {
@@ -151,5 +258,43 @@ mod tests {
 
         // Shrinking token list must not panic and should return all tokens once.
         assert_eq!(sched.next_batch(&[99, 100], 4), vec![99, 100]);
+    }
+
+    #[test]
+    fn live_refresh_worker_streams_changed_previews_and_joins_synchronously_on_shutdown() {
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracker = DropTracker(dropped.clone());
+        let mut worker = LiveRefreshWorker::spawn_with_capture(move |tok| {
+            let _keep = &tracker;
+            Some(PreviewImage {
+                width: 4,
+                height: 4,
+                bgra: vec![tok as u8; 64],
+            })
+        });
+
+        assert!(worker.try_submit(vec![(7, 0)]));
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            got = worker.drain_updates();
+            if !got.is_empty() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].token, 7);
+        assert_ne!(got[0].hash, 0);
+
+        // Synchronous shutdown guarantees owned resources drop before returning (CRIT-08)
+        worker.shutdown();
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

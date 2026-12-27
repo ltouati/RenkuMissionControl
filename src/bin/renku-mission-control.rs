@@ -30,9 +30,11 @@ use renku_mission_control::expose_layout::{
 use renku_mission_control::i18n::Catalog;
 use renku_mission_control::icons::{McIcon, mc_icon_image};
 use renku_mission_control::instance::{
-    ToggleAction, is_other_instance_running, pid_file_path, toggle_acquire,
+    ToggleAction, acquire_slide_lock, pid_file_path, running_instance_pid, toggle_acquire,
 };
-use renku_mission_control::live_refresh::{LiveRefreshSchedule, sampled_bgra_hash};
+use renku_mission_control::live_refresh::{
+    LiveRefreshSchedule, LiveRefreshWorker, sampled_bgra_hash,
+};
 use renku_mission_control::shortcuts;
 use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_area};
 use renku_mission_control::workspaces::{
@@ -42,7 +44,6 @@ use renku_mission_control::workspaces::{
 use smallvec::smallvec;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const HAIKU_GOLD_HEX: u32 = 0xFFCB00;
@@ -284,7 +285,8 @@ struct MissionControlView {
     wallpapers_by_ws: HashMap<usize, Arc<RenderImage>>,
     bg_rgb_by_ws: HashMap<usize, u32>,
     deskbar: Option<(Arc<RenderImage>, Rect)>,
-    pending_switch_ws: Option<usize>,
+    pending_switch_ws: Option<(usize, u64)>,
+    switch_gen: u64,
     slots: Vec<ExposeSlot>,
     strip_layout: WorkspaceStripLayout,
     selected_idx: Option<usize>,
@@ -302,15 +304,31 @@ struct MissionControlView {
     trace_frame: u32,
     focus_handle: FocusHandle,
     reduce_motion: bool,
-    keep_open: bool,
     dismiss_dispatched: bool,
-    live_refresh_stop: Arc<AtomicBool>,
+    live_worker: LiveRefreshWorker,
+    native_cleaned_up: bool,
+}
+
+impl MissionControlView {
+    /// Synchronously joins the live-refresh capture thread (destroying its
+    /// owned `PreviewCaptureSession`/`BBitmap*`), removes the IPC filter, and
+    /// releases `keep_window_previews` BEFORE `BApplication` tears down
+    /// (eliminating CRIT-08 shutdown UAF).
+    fn shutdown_native_resources(&mut self) {
+        if self.native_cleaned_up {
+            return;
+        }
+        self.native_cleaned_up = true;
+        self.dismiss_dispatched = true;
+        self.live_worker.shutdown();
+        bridge::uninstall_ipc_filter();
+        bridge::keep_window_previews(false);
+    }
 }
 
 impl Drop for MissionControlView {
     fn drop(&mut self) {
-        self.live_refresh_stop.store(true, Ordering::Release);
-        bridge::keep_window_previews(false);
+        self.shutdown_native_resources();
     }
 }
 
@@ -318,7 +336,6 @@ struct MissionControlConfig {
     platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
     force_dark: Option<bool>,
     reduce_motion: bool,
-    keep_open: bool,
     initial_workspace: Option<usize>,
 }
 
@@ -393,6 +410,7 @@ impl MissionControlView {
             bg_rgb_by_ws,
             deskbar: snapshot.deskbar,
             pending_switch_ws: None,
+            switch_gen: 0,
             slots: Vec::new(),
             strip_layout: initial_strip,
             selected_idx: None,
@@ -410,9 +428,9 @@ impl MissionControlView {
             trace_frame: 0,
             focus_handle,
             reduce_motion: config.reduce_motion,
-            keep_open: config.keep_open,
             dismiss_dispatched: false,
-            live_refresh_stop: Arc::new(AtomicBool::new(false)),
+            live_worker: LiveRefreshWorker::spawn(PREVIEW_MAX_W, PREVIEW_MAX_H),
+            native_cleaned_up: false,
         };
         view.recompute_layouts();
         if !view.slots.is_empty() {
@@ -455,131 +473,96 @@ impl MissionControlView {
         })
         .detach();
 
-        // Live background preview refresh worker: continuously updates open
-        // windows (e.g. Chrome, MediaPlayer, WebPositive, Terminal) while
-        // Mission Control is active without blocking the GPUI UI thread or
-        // leaking polychrome atlas tiles.
-        let stop_flag = view.live_refresh_stop.clone();
+        // Live background preview refresh pump: drives `view.live_worker` via
+        // bounded channels (zero `Arc<AtomicBool>`, synchronous join on quit).
         cx.spawn_in(window, async move |this, cx| {
             let mut schedule = LiveRefreshSchedule::new();
-            let mut session = Some(bridge::PreviewCaptureSession::new(
-                PREVIEW_MAX_W,
-                PREVIEW_MAX_H,
-            ));
             loop {
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
                 let tick_start = Instant::now();
-                let mut paused = true;
                 let mut total_windows = 0usize;
-                let mut batch: Vec<(i32, u64)> = Vec::new();
+                let mut stop = false;
 
-                let poll_res = this.update_in(cx, |view, _window, _cx| {
-                    paused = LiveRefreshSchedule::is_paused(
+                let step_res = this.update_in(cx, |view, window, cx| {
+                    if view.dismiss_dispatched || view.native_cleaned_up {
+                        stop = true;
+                        return;
+                    }
+                    // 1. Apply any completed frames from the worker channel
+                    let updates = view.live_worker.drain_updates();
+                    if !updates.is_empty() && view.drag.is_none() {
+                        let mut any_applied = false;
+                        for upd in updates {
+                            let Some(entry) = view.visuals.get_mut(&upd.token) else {
+                                continue;
+                            };
+                            if entry.preview_hash == upd.hash {
+                                continue;
+                            }
+                            let Some(img) = bgra_to_render_image(
+                                upd.preview.width,
+                                upd.preview.height,
+                                upd.preview.bgra,
+                            ) else {
+                                continue;
+                            };
+                            entry.preview_w = upd.preview.width as f32;
+                            entry.preview_h = upd.preview.height as f32;
+                            entry.preview_hash = upd.hash;
+                            if let Some(old_img) = entry.preview.replace(img) {
+                                let _ = window.drop_image(old_img);
+                            }
+                            any_applied = true;
+                        }
+                        if any_applied {
+                            cx.notify();
+                        }
+                    }
+
+                    // 2. Enqueue the next round-robin batch when not animating/dragging
+                    let paused = LiveRefreshSchedule::is_paused(
                         view.timeline.is_animating(),
                         view.slide.is_some() || view.pending_switch_ws.is_some(),
                         view.drag.is_some(),
                         view.dismiss_dispatched,
                     );
-                    if paused {
-                        return;
-                    }
-                    let live_tokens: Vec<i32> = view
-                        .windows_by_ws
-                        .get(view.active_workspace)
-                        .map(|list| {
-                            list.iter()
-                                .filter(|w| !w.is_minimized)
-                                .map(|w| w.token)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    total_windows = live_tokens.len();
-                    for tok in schedule.next_batch(&live_tokens, LIVE_REFRESH_MAX_BATCH) {
-                        let prev_hash = view
-                            .visuals
-                            .get(&tok)
-                            .map(|v| v.preview_hash)
-                            .unwrap_or(0);
-                        batch.push((tok, prev_hash));
+                    if !paused {
+                        let live_tokens: Vec<i32> = view
+                            .windows_by_ws
+                            .get(view.active_workspace)
+                            .map(|list| {
+                                list.iter()
+                                    .filter(|w| !w.is_minimized)
+                                    .map(|w| w.token)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        total_windows = live_tokens.len();
+                        let batch: Vec<(i32, u64)> = schedule
+                            .next_batch(&live_tokens, LIVE_REFRESH_MAX_BATCH)
+                            .into_iter()
+                            .map(|tok| {
+                                let prev_hash = view
+                                    .visuals
+                                    .get(&tok)
+                                    .map(|v| v.preview_hash)
+                                    .unwrap_or(0);
+                                (tok, prev_hash)
+                            })
+                            .collect();
+                        let _ = view.live_worker.try_submit(batch);
                     }
                 });
-                if poll_res.is_err() || stop_flag.load(Ordering::Acquire) {
+                if step_res.is_err() || stop {
                     break;
-                }
-
-                if !paused && !batch.is_empty() {
-                    let mut owned_session = session.take().unwrap_or_else(|| {
-                        bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H)
-                    });
-                    let bg_stop = stop_flag.clone();
-                    let (returned_session, updates) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let mut changed = Vec::new();
-                            for (tok, prev_hash) in batch {
-                                if bg_stop.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                if let Some(cap) = owned_session.capture(tok) {
-                                    let hash =
-                                        sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
-                                    if hash != prev_hash {
-                                        changed.push((tok, cap, hash));
-                                    }
-                                }
-                            }
-                            (owned_session, changed)
-                        })
-                        .await;
-                    session = Some(returned_session);
-
-                    if stop_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !updates.is_empty() {
-                        let apply_res = this.update_in(cx, |view, window, cx| {
-                            if view.dismiss_dispatched || view.drag.is_some() {
-                                return;
-                            }
-                            let mut any_applied = false;
-                            for (tok, cap, hash) in updates {
-                                let Some(entry) = view.visuals.get_mut(&tok) else {
-                                    continue;
-                                };
-                                if entry.preview_hash == hash {
-                                    continue;
-                                }
-                                let Some(img) =
-                                    bgra_to_render_image(cap.width, cap.height, cap.bgra)
-                                else {
-                                    continue;
-                                };
-                                entry.preview_w = cap.width as f32;
-                                entry.preview_h = cap.height as f32;
-                                entry.preview_hash = hash;
-                                if let Some(old_img) = entry.preview.replace(img) {
-                                    let _ = window.drop_image(old_img);
-                                }
-                                any_applied = true;
-                            }
-                            if any_applied {
-                                cx.notify();
-                            }
-                        });
-                        if apply_res.is_err() {
-                            break;
-                        }
-                    }
                 }
 
                 let target_ms = LiveRefreshSchedule::tick_interval_ms(total_windows);
                 let target = Duration::from_millis(target_ms);
-                let wait = target.saturating_sub(tick_start.elapsed()).max(Duration::from_millis(16));
+                let wait = target
+                    .saturating_sub(tick_start.elapsed())
+                    .max(Duration::from_millis(16));
                 cx.background_executor().timer(wait).await;
             }
-            drop(session);
         })
         .detach();
 
@@ -642,10 +625,8 @@ impl MissionControlView {
     }
 
     fn begin_exit(&mut self, focus_token: Option<i32>, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.keep_open && focus_token.is_none() {
-            // Allow Esc to close even in --keep-open mode.
-        }
         self.drag = None;
+        self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
         // Raise & unminimize the clicked target window NOW while our opaque
         // floating Mission Control overlay still covers the desktop so by the
@@ -669,10 +650,10 @@ impl MissionControlView {
         }
         if let TimelinePhase::Dismissed { focus_token } = self.pose.phase {
             self.dismiss_dispatched = true;
-            self.live_refresh_stop.store(true, Ordering::Release);
             if let Some(tok) = focus_token {
                 bridge::focus_window(tok, self.active_workspace);
             }
+            self.shutdown_native_resources();
             cx.quit();
         }
     }
@@ -796,13 +777,15 @@ impl MissionControlView {
         // space cleanly visible for 35 ms while app_server repaints the
         // incoming Desktop wallpaper & windows, then glide seamlessly.
         cx.notify();
-        self.pending_switch_ws = Some(ws);
+        self.switch_gen = self.switch_gen.wrapping_add(1);
+        let switch_token = self.switch_gen;
+        self.pending_switch_ws = Some((ws, switch_token));
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(35))
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if view.pending_switch_ws != Some(ws) {
+                if view.pending_switch_ws != Some((ws, switch_token)) || ws >= view.grid.total() {
                     return;
                 }
                 view.pending_switch_ws = None;
@@ -978,10 +961,13 @@ impl MissionControlView {
         if next == self.grid {
             return false;
         }
+        self.switch_gen = self.switch_gen.wrapping_add(1);
+        self.pending_switch_ws = None;
         let old_total = self.grid.total();
         let new_total = next.total();
 
-        // Migrate any windows beyond the new total onto the last surviving workspace.
+        // Migrate any windows beyond the new total onto the last surviving workspace,
+        // avoiding duplicate entries for sticky multi-workspace windows.
         if new_total < old_total {
             let fallback = new_total - 1;
             for src_ws in new_total..old_total {
@@ -992,11 +978,15 @@ impl MissionControlView {
                         if let Some(vis) = self.visuals.get_mut(&win.token) {
                             vis.info.workspaces = win.workspaces;
                         }
-                        self.windows_by_ws[fallback].push(win);
+                        if !self.windows_by_ws[fallback].iter().any(|w| w.token == win.token) {
+                            self.windows_by_ws[fallback].push(win);
+                        }
                     }
                 }
             }
             self.windows_by_ws.truncate(new_total);
+            self.wallpapers_by_ws.retain(|&idx, _| idx < new_total);
+            self.bg_rgb_by_ws.retain(|&idx, _| idx < new_total);
         } else {
             self.windows_by_ws.resize_with(new_total, Vec::new);
         }
@@ -1031,6 +1021,8 @@ impl MissionControlView {
         if !self.windows_by_ws[ws].is_empty() {
             return;
         }
+        self.switch_gen = self.switch_gen.wrapping_add(1);
+        self.pending_switch_ws = None;
         let total = self.grid.total();
         for (src_ws, list) in self
             .windows_by_ws
@@ -1044,6 +1036,31 @@ impl MissionControlView {
             }
         }
         self.windows_by_ws.remove(ws);
+        // Remap cached wallpapers & background colors after workspace index shift
+        self.wallpapers_by_ws = std::mem::take(&mut self.wallpapers_by_ws)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if k == ws {
+                    None
+                } else if k > ws {
+                    Some((k - 1, v))
+                } else {
+                    Some((k, v))
+                }
+            })
+            .collect();
+        self.bg_rgb_by_ws = std::mem::take(&mut self.bg_rgb_by_ws)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if k == ws {
+                    None
+                } else if k > ws {
+                    Some((k - 1, v))
+                } else {
+                    Some((k, v))
+                }
+            })
+            .collect();
         let next = WorkspaceGrid::new(self.grid.columns - 1, 1);
         self.grid = next;
         bridge::set_workspace_layout(next);
@@ -1064,11 +1081,14 @@ impl MissionControlView {
         }
         bridge::move_window_to_workspace(token, target_ws);
 
+        // Remove from ALL workspaces so sticky multi-workspace windows never duplicate.
         let mut extracted: Option<NativeWindowInfo> = None;
         for list in &mut self.windows_by_ws {
             if let Some(pos) = list.iter().position(|w| w.token == token) {
-                extracted = Some(list.remove(pos));
-                break;
+                let removed = list.remove(pos);
+                if extracted.is_none() {
+                    extracted = Some(removed);
+                }
             }
         }
         if let Some(mut win) = extracted {
@@ -2336,9 +2356,10 @@ fn run_switch_workspace_cli(
         return 0;
     }
 
-    // 2. Run the zero-flash, VSync-locked 60 FPS native 2D workspace slide
-    //    (syncing display mode beforehand and hiding both old & new Deskbar
-    //    during the slide — zero Vulkan/Venus cold-start overhead!).
+    // 2. Serialize concurrent slide invocations and run the zero-flash native
+    //    2D workspace slide (syncing display mode transiently and hiding both
+    //    old & new Deskbar during the slide — zero Vulkan cold-start overhead!).
+    let _slide_lock = acquire_slide_lock();
     let catalog = match &locale_override {
         Some(loc) => Catalog::for_locale(loc),
         None => Catalog::from_system_locale(),
@@ -2363,6 +2384,8 @@ fn run_snap_cli(zone_arg: &str) -> i32 {
         );
         return 2;
     };
+    // Hold one process-lifetime CLI BApplication across both calls (MC-H4).
+    let _cli_app = bridge::CliAppGuard::new();
     let metrics = bridge::query_desktop_metrics();
     let work = usable_work_area(metrics.screen, metrics.deskbar);
     let target = compute_snap_rect(cmd, work);
@@ -2449,11 +2472,12 @@ fn main() {
         .and_then(|s| WorkspaceGrid::parse(s));
 
     let pid_path = pid_file_path();
-    // Prefer smooth animated IPC dismiss ('MCtg') over SIGTERM when another
-    // Mission Control instance is open so F3 / Ctrl+Up glides cleanly back to
-    // the desktop with zero black flash! Only check IPC if PID is live so fresh
-    // launches never construct a temporary ScopedBApp before RenkuPlatform.
-    if is_other_instance_running(&pid_path) && bridge::send_dismiss_to_running() {
+    // Prefer smooth animated IPC dismiss ('MCtg') targeting the verified
+    // overlay.pid team over SIGTERM so F3 / Ctrl+Up glides cleanly back to the
+    // desktop with zero black flash!
+    if let Some(existing_pid) = running_instance_pid(&pid_path)
+        && bridge::send_dismiss_to_running(Some(existing_pid))
+    {
         return;
     }
 
@@ -2480,12 +2504,12 @@ fn main() {
         // Pin Mission Control across ALL workspaces as a borderless floating
         // overlay so switching workspaces inside Exposé never hides or flashes
         // the window.
-        platform_for_run.set_next_window_flags(WindowFlags(
+        let mc_flags = WindowFlags(
             WindowFlags::BORDERLESS.0
                 | WindowFlags::FLOATING.0
                 | WindowFlags::ALL_WORKSPACES.0
                 | WindowFlags::MATCH_SCREEN.0,
-        ));
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -2497,24 +2521,37 @@ fn main() {
         };
 
         let platform_for_view = platform_for_run.clone();
-        let open_task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                MissionControlView::new(
-                    snapshot,
-                    theme,
-                    catalog,
-                    MissionControlConfig {
-                        platform: platform_for_view,
-                        force_dark,
-                        reduce_motion,
-                        keep_open,
-                        initial_workspace,
-                    },
-                    window,
-                    cx,
-                )
-            })
-        });
+        let open_task = platform_for_run.open_window_with_flags(
+            mc_flags,
+            options,
+            cx,
+            move |window, cx| {
+                let entity = cx.new(|cx| {
+                    MissionControlView::new(
+                        snapshot,
+                        theme,
+                        catalog,
+                        MissionControlConfig {
+                            platform: platform_for_view,
+                            force_dark,
+                            reduce_motion,
+                            initial_workspace,
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                // CRIT-08: Synchronously join LiveRefreshWorker & release
+                // native resources BEFORE BApplication shuts down!
+                let entity_for_quit = entity.clone();
+                cx.on_app_quit(move |cx| {
+                    entity_for_quit.update(cx, |v, _| v.shutdown_native_resources());
+                    async {}
+                })
+                .detach();
+                entity
+            },
+        );
         cx.spawn(async move |_| {
             if let Err(err) = open_task.await {
                 eprintln!("[RenkuMissionControl] MissionControlView open_window failed: {err:#}");

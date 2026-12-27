@@ -9,6 +9,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([~-][A-Za-z0-9.+]+)?$ ]]; then
+  echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0)" >&2
+  exit 1
+fi
 HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
 TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 

@@ -113,7 +113,11 @@ impl MissionTimeline {
     }
 
     pub fn advance(&mut self, dt_secs: f32) -> TimelinePose {
-        let dt = dt_secs.clamp(0.0, MAX_FRAME_DT_SECS);
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
+        } else {
+            0.0
+        };
 
         if self.reduce_motion {
             return match self.phase {
@@ -271,7 +275,8 @@ fn sample_staggered_pill_sequence(u: f32) -> (f32, f32) {
 /// Tweens between two `Rect` frames using `keyframe::ease(Linear, ...)` on top
 /// of an already-eased morph factor `t`.
 pub fn interpolate_rect(from: Rect, to: Rect, t: f32) -> Rect {
-    ease(Linear, from, to, t.clamp(0.0, 1.0))
+    let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    ease(Linear, from, to, clamped)
 }
 
 /// Linearly blends two packed `0xRRGGBB` colors by `t` in `0.0..=1.0`.
@@ -408,7 +413,7 @@ impl WorkspaceSlideTimeline {
     /// Evaluates a deterministic normalized pose at `u` in `0.0..=1.0` (used by
     /// visual audit preview hooks).
     pub fn sample_at(&self, u: f32) -> SlidePose {
-        let u_clamped = u.clamp(0.0, 1.0);
+        let u_clamped = if u.is_finite() { u.clamp(0.0, 1.0) } else { 1.0 };
         if self.bouncing {
             self.eval_bounce(u_clamped)
         } else {
@@ -435,7 +440,11 @@ impl WorkspaceSlideTimeline {
             };
             return self.last_pose;
         }
-        let dt = dt_secs.clamp(0.0, MAX_FRAME_DT_SECS);
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, MAX_FRAME_DT_SECS)
+        } else {
+            0.0
+        };
         self.elapsed_secs += dt;
         let duration = if self.bouncing {
             WORKSPACE_BOUNCE_DURATION_SECS
@@ -792,6 +801,29 @@ mod tests {
         // Reduce motion snaps immediately
         let mut rm = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 2048.0, 1280.0, true, 0);
         assert!(rm.advance(0.0).finished);
+    }
+
+    #[test]
+    fn nan_and_infinite_dt_never_poison_mission_or_slide_timelines() {
+        let mut tl = MissionTimeline::new_immediate(112.0, false);
+        let p_nan = tl.advance(f32::NAN);
+        assert!(p_nan.morph_t.is_finite());
+        let p_inf = tl.advance(f32::INFINITY);
+        assert!(p_inf.morph_t.is_finite());
+        for _ in 0..30 {
+            tl.advance(0.016);
+        }
+        assert_eq!(tl.phase(), TimelinePhase::Open);
+
+        let mut slide = WorkspaceSlideTimeline::new_slide(1.0, 0.0, 1920.0, 1080.0, false, 0);
+        let s_nan = slide.advance(f32::NAN);
+        assert!(s_nan.outgoing_dx.is_finite() && s_nan.incoming_dx.is_finite());
+        let s_sample = slide.sample_at(f32::NAN);
+        assert!(s_sample.outgoing_dx.is_finite() && s_sample.incoming_dx.is_finite());
+        for _ in 0..30 {
+            slide.advance(0.016);
+        }
+        assert!(slide.current_pose().finished);
     }
 
     #[test]

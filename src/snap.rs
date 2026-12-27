@@ -87,10 +87,14 @@ pub fn compute_snap_rect(cmd: SnapCommand, work_area: Rect) -> Rect {
         }
         SnapCommand::Maximize => work_area,
         SnapCommand::Center => {
-            let w = (work_area.w * 0.68).round().clamp(320.0, work_area.w);
-            let h = (work_area.h * 0.72).round().clamp(240.0, work_area.h);
-            let x = (work_area.x + (work_area.w - w) * 0.5).round();
-            let y = (work_area.y + (work_area.h - h) * 0.5).round();
+            let max_w = work_area.w.max(0.0);
+            let max_h = work_area.h.max(0.0);
+            let min_w = 320.0f32.min(max_w);
+            let min_h = 240.0f32.min(max_h);
+            let w = (max_w * 0.68).round().clamp(min_w, max_w);
+            let h = (max_h * 0.72).round().clamp(min_h, max_h);
+            let x = (work_area.x + (max_w - w) * 0.5).round();
+            let y = (work_area.y + (max_h - h) * 0.5).round();
             Rect::new(x, y, w, h)
         }
     }
@@ -134,5 +138,19 @@ mod tests {
         assert!((center.cx() - work_bot.cx()).abs() < 1.0);
         assert!((center.cy() - work_bot.cy()).abs() < 1.0);
         assert!(center.w < work_bot.w && center.h < work_bot.h);
+    }
+
+    #[test]
+    fn center_snap_does_not_panic_on_narrow_or_tiny_work_areas() {
+        let tiny = Rect::new(10.0, 20.0, 200.0, 150.0);
+        let r = compute_snap_rect(SnapCommand::Center, tiny);
+        assert!(r.w <= tiny.w && r.h <= tiny.h);
+        assert!(r.w > 0.0 && r.h > 0.0);
+        assert!(r.x >= tiny.x && r.y >= tiny.y);
+
+        let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
+        let r0 = compute_snap_rect(SnapCommand::Center, zero);
+        assert_eq!(r0.w, 0.0);
+        assert_eq!(r0.h, 0.0);
     }
 }

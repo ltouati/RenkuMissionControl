@@ -1,15 +1,28 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Hardened single-instance toggle lock (`0600` / `O_NOFOLLOW`) so `F3`,
-//! `Ctrl+Up`, and 4-finger swipe up toggle Mission Control cleanly.
+//! Hardened single-instance toggle lock (`0600` / `0700` / `O_NOFOLLOW` /
+//! kernel `File::lock()`) so rapid `F3`, `Ctrl+Up`, and 4-finger swipes
+//! serialize atomically without spawning duplicate overlays or signaling
+//! unrelated processes.
 
-use std::fs;
+use renku_kit::{atomic_write_private, create_private_dir_all, read_bounded_file_nofollow, user_home_dir};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
+    _hold_file: Option<File>,
+}
+
+/// Exclusive serialization lock for native workspace slide transitions so rapid
+/// `Ctrl+Arrow` presses run sequentially without racing Deskbar hide/show or
+/// overlapping overlay windows.
+#[derive(Debug)]
+pub struct SlideLock {
+    _file: File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,33 +31,51 @@ pub enum ToggleAction {
     ClosedExisting,
 }
 
+fn cache_dir() -> PathBuf {
+    user_home_dir("/boot/home").join("config/cache/RenkuMissionControl")
+}
+
 pub fn pid_file_path() -> PathBuf {
-    if cfg!(target_os = "haiku") {
-        PathBuf::from("/boot/home/config/cache/RenkuMissionControl/overlay.pid")
+    cache_dir().join("overlay.pid")
+}
+
+pub fn slide_lock_path() -> PathBuf {
+    cache_dir().join("slide.lock")
+}
+
+pub fn acquire_slide_lock() -> Option<SlideLock> {
+    let path = slide_lock_path();
+    let file = open_lock_file(&path).ok()?;
+    file.lock().ok()?;
+    Some(SlideLock { _file: file })
+}
+
+/// Reads the verified PID of a running Mission Control Exposé instance, if any.
+pub fn running_instance_pid(path: &Path) -> Option<i32> {
+    running_instance_pid_with(path, is_live_mission_control_pid)
+}
+
+pub fn running_instance_pid_with(path: &Path, is_owner_alive: impl Fn(i32) -> bool) -> Option<i32> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = read_bounded_file_nofollow(path, 32).ok()?;
+    let pid = raw.trim().parse::<i32>().ok()?;
+    let my_pid = std::process::id() as i32;
+    if pid > 10 && pid != my_pid && is_owner_alive(pid) {
+        Some(pid)
     } else {
-        std::env::temp_dir().join("RenkuMissionControl/overlay.pid")
+        None
     }
 }
 
 pub fn is_other_instance_running(path: &Path) -> bool {
-    is_other_instance_running_with(path, is_live_mission_control_pid)
+    running_instance_pid(path).is_some()
 }
 
 pub fn is_other_instance_running_with(path: &Path, is_owner_alive: impl Fn(i32) -> bool) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    let Ok(raw) = read_pid_file(path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<i32>() else {
-        return false;
-    };
-    let my_pid = std::process::id() as i32;
-    pid > 10 && pid != my_pid && is_owner_alive(pid)
+    running_instance_pid_with(path, is_owner_alive).is_some()
 }
 
 pub fn dismiss_if_running(path: &Path) -> bool {
@@ -62,7 +93,7 @@ pub fn dismiss_if_running_with(
     if !meta.file_type().is_file() {
         return false;
     }
-    let Ok(raw) = read_pid_file(path) else {
+    let Ok(raw) = read_bounded_file_nofollow(path, 32) else {
         return false;
     };
     let Ok(pid) = raw.trim().parse::<i32>() else {
@@ -76,6 +107,11 @@ pub fn dismiss_if_running_with(
     }
     if is_owner_alive(pid) {
         terminate(pid);
+        // Wait briefly for the dismissed process to exit cleanly before unlinking.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline && is_owner_alive(pid) {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         let _ = fs::remove_file(path);
         return true;
     }
@@ -92,15 +128,36 @@ pub fn toggle_acquire_with(
     is_owner_alive: impl Fn(i32) -> bool,
     terminate: impl Fn(i32),
 ) -> (ToggleAction, Option<InstanceLock>) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = create_private_dir_all(parent);
+    }
+    // Serialize rapid concurrent F3/Ctrl+Up launches using a sibling flock file.
+    let lock_path = path.with_extension("lock");
+    let mutex_file = open_lock_file(&lock_path).ok();
+    if let Some(ref f) = mutex_file {
+        let _ = f.lock();
+    }
+
     if dismiss_if_running_with(&path, is_owner_alive, terminate) {
         return (ToggleAction::ClosedExisting, None);
     }
-    if let Some(parent) = path.parent() {
-        create_private_dir(parent);
+
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return (ToggleAction::Run, None);
     }
     let pid_text = format!("{}\n", std::process::id());
-    if write_pid_file(&path, &pid_text).is_ok() {
-        (ToggleAction::Run, Some(InstanceLock { path }))
+    if atomic_write_private(&path, pid_text.as_bytes()).is_ok() {
+        (
+            ToggleAction::Run,
+            Some(InstanceLock {
+                path,
+                _hold_file: None,
+            }),
+        )
     } else {
         (ToggleAction::Run, None)
     }
@@ -108,7 +165,7 @@ pub fn toggle_acquire_with(
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        if let Ok(raw) = read_pid_file(&self.path)
+        if let Ok(raw) = read_bounded_file_nofollow(&self.path, 32)
             && raw.trim().parse::<u32>().ok() == Some(std::process::id())
         {
             let _ = fs::remove_file(&self.path);
@@ -116,55 +173,27 @@ impl Drop for InstanceLock {
     }
 }
 
-fn create_private_dir(dir: &Path) {
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = fs::create_dir_all(dir);
-    }
-}
-
-fn read_pid_file(path: &Path) -> std::io::Result<String> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
         use std::os::unix::fs::OpenOptionsExt;
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let mut buf = String::new();
-        f.take(32).read_to_string(&mut buf)?;
-        Ok(buf)
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    #[cfg(not(unix))]
-    {
-        fs::read_to_string(path)
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
     }
-}
-
-fn write_pid_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        f.write_all(contents.as_bytes())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-    }
+    Ok(f)
 }
 
 fn is_live_mission_control_pid(pid: i32) -> bool {
@@ -212,10 +241,14 @@ mod tests {
         // Verified live Mission Control PID must be toggled closed.
         fs::write(&path, "42425\n").unwrap();
         assert!(is_other_instance_running_with(&path, |p| p == 42425));
+        let alive = Cell::new(true);
         let (act2, guard2) = toggle_acquire_with(
             path.clone(),
-            |p| p == 42425,
-            |p| signaled.set(p),
+            |p| p == 42425 && alive.get(),
+            |p| {
+                signaled.set(p);
+                alive.set(false);
+            },
         );
         assert_eq!(act2, ToggleAction::ClosedExisting);
         assert_eq!(signaled.get(), 42425);
@@ -247,7 +280,8 @@ mod tests {
             std::os::unix::fs::symlink(&victim, &link).unwrap();
             assert!(!is_other_instance_running(&link));
             assert!(!dismiss_if_running(&link));
-            assert!(write_pid_file(&link, "12345\n").is_err());
+            let (_, sym_guard) = toggle_acquire(link.clone());
+            assert!(sym_guard.is_none());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
 
             // Missing file, own PID, and system PID <= 10 are not "other" instances.
@@ -257,15 +291,25 @@ mod tests {
             fs::write(&path, "1\n").unwrap();
             assert!(!is_other_instance_running(&path));
 
-            // Another live PID (> 10, != self) is detected without signaling it.
-            // SAFETY: getppid() is a pure read-only POSIX query.
-            let ppid = unsafe { libc::getppid() };
-            if ppid > 10 && ppid != std::process::id() as i32 {
-                fs::write(&path, format!("{ppid}\n")).unwrap();
-                assert!(is_other_instance_running(&path));
-            }
+            // Verified other PID is detected without signaling it.
+            fs::write(&path, "54321\n").unwrap();
+            assert!(is_other_instance_running_with(&path, |p| p == 54321));
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_file_path_is_private_and_non_haiku_identity_rejects_unrelated_process() {
+        let p = pid_file_path();
+        assert!(
+            !p.starts_with("/tmp"),
+            "pid_file_path must not live in world-writable /tmp: {}",
+            p.display()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!crate::bridge::is_team_mission_control(1));
+        }
     }
 }
