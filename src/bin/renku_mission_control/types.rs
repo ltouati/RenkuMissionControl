@@ -7,6 +7,7 @@
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use renku_kit::HaikuTheme;
+use renku_kit::animation::Animated;
 use renku_mission_control::animation::{SlidePose, WorkspaceSlideTimeline};
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{ExposeSlot, Rect};
@@ -49,6 +50,7 @@ pub struct DragState {
     pub cur_y: f32,
     pub active: bool,
     pub drop_target: Option<StripDropTarget>,
+    pub ghost_size: Animated<(f32, f32)>,
 }
 
 pub struct Palette {

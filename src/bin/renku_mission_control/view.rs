@@ -14,8 +14,10 @@ use gpui::{
     ScrollEvent, Window,
 };
 use renku_kit::HaikuTheme;
+use renku_kit::animation::Motion;
 use renku_mission_control::animation::{
-    MissionTimeline, TimelinePhase, TimelinePose, WorkspaceSlideTimeline,
+    AddedWorkspaceTracker, MissionTimeline, TimelinePhase, TimelinePose, WorkspaceSlideTimeline,
+    drag_ghost_target_size,
 };
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
@@ -51,6 +53,7 @@ pub struct MissionControlView {
     pub selected_idx: Option<usize>,
     pub hovered_token: Option<i32>,
     pub hovered_ws: Option<usize>,
+    pub added_ws: AddedWorkspaceTracker,
     pub drag: Option<DragState>,
     pub timeline: MissionTimeline,
     pub pose: TimelinePose,
@@ -150,6 +153,7 @@ impl MissionControlView {
             selected_idx: None,
             hovered_token: None,
             hovered_ws: None,
+            added_ws: AddedWorkspaceTracker::new(),
             drag: None,
             timeline,
             pose,
@@ -372,6 +376,7 @@ impl MissionControlView {
 
     pub fn begin_exit(&mut self, focus_token: Option<i32>, _window: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
+        self.added_ws.clear();
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
         // Raise & unminimize the clicked target window NOW while our opaque
@@ -467,6 +472,7 @@ impl MissionControlView {
         if ws >= self.grid.total() || ws == self.active_workspace {
             return;
         }
+        self.added_ws.clear();
         let from_ws = self.active_workspace;
         let mut outgoing_slots = self.slots.clone();
         let outgoing_wallpaper = self.wallpapers_by_ws.get(&from_ws).cloned();
@@ -638,6 +644,7 @@ impl MissionControlView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.added_ws.clear();
         if let Some(next_ws) = step_workspace(self.grid, self.active_workspace, dir) {
             self.switch_workspace(next_ws, window, cx);
         } else if !self.reduce_motion {
@@ -749,6 +756,7 @@ impl MissionControlView {
         } else {
             self.windows_by_ws.resize_with(new_total, Vec::new);
         }
+        self.added_ws.record_resize(old_total, new_total);
 
         bridge::set_workspace_layout(next);
         self.grid = next;
@@ -780,6 +788,7 @@ impl MissionControlView {
         if !self.windows_by_ws[ws].is_empty() {
             return;
         }
+        self.added_ws.clear();
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
         if let Some(slide) = self.slide.take()
@@ -966,7 +975,18 @@ impl MissionControlView {
             }
         }
         if drag.active {
+            let prev_over = drag.drop_target.is_some();
             drag.drop_target = hit_test_strip_drop(&self.strip_layout, mx, my);
+            let now_over = drag.drop_target.is_some();
+            if now_over != prev_over {
+                let target = drag_ghost_target_size(drag.preview_w, drag.preview_h, now_over);
+                let motion = if self.reduce_motion {
+                    Motion::instant()
+                } else {
+                    Motion::interactive()
+                };
+                drag.ghost_size.animate_to(target, motion);
+            }
             cx.notify();
         }
     }

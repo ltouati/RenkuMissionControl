@@ -14,7 +14,12 @@ use gpui::{
     MouseDownEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation,
     SpringConfig, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
 };
-use renku_mission_control::animation::{TimelinePhase, interpolate_rect};
+use renku_kit::animation::{
+    AnimColor, AnimRect, Animated, Edge, Motion, RenkuAnimateExt, Transition, ms,
+};
+use renku_mission_control::animation::{
+    TimelinePhase, drag_ghost_target_size, interpolate_rect, scaled_card_rect,
+};
 use renku_mission_control::expose_layout::sort_slots_for_paint;
 use renku_mission_control::icons::{McIcon, mc_icon_image};
 use renku_mission_control::workspaces::StripDropTarget;
@@ -150,8 +155,25 @@ impl MissionControlView {
                 );
             }
 
-            // Drop-target golden tint overlay during window drag
-            if is_drop {
+            // Drop-target golden tint overlay during window drag (smoothly faded)
+            if self.pose.phase == TimelinePhase::Open && self.slide.is_none() {
+                let tint_motion = if self.reduce_motion {
+                    Motion::instant()
+                } else {
+                    Motion::ease_out(ms(120))
+                };
+                thumb = thumb.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgb(HAIKU_GOLD_HEX))
+                        .animate_opacity(
+                            ("mc-ws-drop-tint", ws_idx),
+                            if is_drop { 0.24 } else { 0.0 },
+                            tint_motion,
+                        ),
+                );
+            } else if is_drop {
                 thumb = thumb.child(
                     div()
                         .absolute()
@@ -208,6 +230,25 @@ impl MissionControlView {
                 .to(target_scale)
                 .with_epsilon(0.002);
 
+            let strip_interactive = self.pose.phase == TimelinePhase::Open
+                && !self.timeline.is_animating()
+                && self.slide.is_none();
+            let thumb_node: gpui::AnyElement = if strip_interactive
+                && !self.reduce_motion
+                && let Some(appear_key) = self.added_ws.appear_id_for(ws_idx)
+            {
+                thumb
+                    .with_appear_transition(
+                        ("mc-ws-new", appear_key),
+                        Transition::move_edge(Edge::Trailing, 14.0)
+                            .combined(Transition::opacity()),
+                        Motion::snappy(),
+                    )
+                    .into_any_element()
+            } else {
+                thumb.into_any_element()
+            };
+
             let mut slot_inner = div()
                 .id(("mc-ws-tile", ws_idx))
                 .cursor_pointer()
@@ -231,7 +272,7 @@ impl MissionControlView {
                 .flex_col()
                 .items_center()
                 .gap(px(5.0))
-                .child(thumb);
+                .child(thumb_node);
 
             if !compact {
                 let label = self.catalog.workspace_label(ws_idx + 1);
@@ -298,47 +339,58 @@ impl MissionControlView {
         // Quick `+` add-column / drop-to-create button beside the grid
         if let Some(add_rect) = self.strip_layout.add_button_rect {
             let is_drop = active_drop == Some(StripDropTarget::CreateWorkspace);
+            let add_bg = if is_drop {
+                rgb_alpha(HAIKU_GOLD_HEX, 0.95)
+            } else {
+                p.btn_bg_rgba
+            };
+            let add_border = if is_drop {
+                rgb_alpha(HAIKU_GOLD_HEX, 1.0)
+            } else {
+                p.btn_border_rgba
+            };
+            let add_motion = if self.reduce_motion {
+                Motion::instant()
+            } else {
+                Motion::ease_out(ms(120))
+            };
+            let add_btn = div()
+                .id("mc-ws-add")
+                .cursor_pointer()
+                .absolute()
+                .left(px(add_rect.x))
+                .top(px(add_rect.y))
+                .w(px(add_rect.w))
+                .h(px(add_rect.h))
+                .rounded(px(4.0))
+                .bg(rgba(add_bg))
+                .when(!is_drop, |d| d.hover(|s| s.bg(rgba(p.btn_hover_rgba))))
+                .border_1()
+                .border_color(rgba(add_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = this.add_column(cx);
+                    }),
+                )
+                .child(
+                    img(mc_icon_image(
+                        McIcon::Plus,
+                        14,
+                        if is_drop { 0x111111 } else { p.strip_text },
+                    ))
+                    .w(px(14.0))
+                    .h(px(14.0)),
+                );
             bar = bar.child(
-                div()
-                    .id("mc-ws-add")
-                    .cursor_pointer()
-                    .absolute()
-                    .left(px(add_rect.x))
-                    .top(px(add_rect.y))
-                    .w(px(add_rect.w))
-                    .h(px(add_rect.h))
-                    .rounded(px(4.0))
-                    .bg(rgba(if is_drop {
-                        rgb_alpha(HAIKU_GOLD_HEX, 0.95)
-                    } else {
-                        p.btn_bg_rgba
-                    }))
-                    .hover(|s| s.bg(rgba(p.btn_hover_rgba)))
-                    .border_1()
-                    .border_color(rgba(if is_drop {
-                        rgb_alpha(HAIKU_GOLD_HEX, 1.0)
-                    } else {
-                        p.btn_border_rgba
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            let _ = this.add_column(cx);
-                        }),
-                    )
-                    .child(
-                        img(mc_icon_image(
-                            McIcon::Plus,
-                            14,
-                            if is_drop { 0x111111 } else { p.strip_text },
-                        ))
-                        .w(px(14.0))
-                        .h(px(14.0)),
-                    ),
+                add_btn
+                    .animated("mc-ws-add-anim", add_motion)
+                    .bg(AnimColor::rgba(add_bg))
+                    .border_color(AnimColor::rgba(add_border)),
             );
         }
 
@@ -598,7 +650,8 @@ impl MissionControlView {
             // Keyframe-eased rect morph between desktop frame and Exposé slot!
             let base_rect = interpolate_rect(slot.desktop_rect, slot.slot_rect, self.pose.morph_t);
 
-            // GPUI analytical SpringAnimation for hover / keyboard-focus lift!
+            // Unified spring scale target for hover / keyboard-focus lift and
+            // smooth AnimRect slot reflow while Mission Control is open!
             let hover_target: f32 = if is_dragged_source {
                 0.94
             } else if is_hovered {
@@ -608,9 +661,6 @@ impl MissionControlView {
             } else {
                 1.0
             };
-            let spring = SpringAnimation::new(SpringConfig::new(420.0, 28.0, 1.0))
-                .to(hover_target)
-                .with_epsilon(0.0015);
 
             let title = if vis.info.title.trim().is_empty() {
                 if vis.info.app_name.trim().is_empty() {
@@ -736,8 +786,9 @@ impl MissionControlView {
                 .justify_center()
                 .child(pill);
 
+            let token_id = u64::from(token as u32);
             let card_el = div()
-                .id(("mc-win-card", token as usize))
+                .id(("mc-win-card", token_id))
                 .cursor_pointer()
                 .absolute()
                 .opacity(if is_dragged_source { 0.35 } else { 1.0 })
@@ -757,6 +808,7 @@ impl MissionControlView {
                         let sx: f32 = ev.position.x.into();
                         let sy: f32 = ev.position.y.into();
                         this.selected_idx = Some(idx);
+                        let init_ghost = drag_ghost_target_size(pw_for_drag, ph_for_drag, false);
                         this.drag = Some(DragState {
                             token,
                             title: title_for_drag.clone(),
@@ -769,6 +821,7 @@ impl MissionControlView {
                             cur_y: sy,
                             active: false,
                             drop_target: None,
+                            ghost_size: Animated::new(init_ghost),
                         });
                         cx.notify();
                     }),
@@ -776,7 +829,10 @@ impl MissionControlView {
                 .child(card_body)
                 .child(pill_holder);
 
-            let card = if self.timeline.is_animating() || is_sliding {
+            let card = if self.timeline.is_animating()
+                || is_sliding
+                || self.pose.phase != TimelinePhase::Open
+            {
                 let w = base_rect.w * slide_scale;
                 let h = base_rect.h * slide_scale;
                 let x = base_rect.x + slide_dx + (base_rect.w - w) * 0.5;
@@ -789,14 +845,27 @@ impl MissionControlView {
                     .opacity(if is_dragged_source { 0.35 } else { slide_alpha })
                     .into_any_element()
             } else {
+                // Smooth spring reflow across Exposé slot changes (e.g., after
+                // dragging a window to another workspace) unified with hover lift.
+                let target_r = scaled_card_rect(base_rect, hover_target);
+                let target_anim = AnimRect::new(target_r.x, target_r.y, target_r.w, target_r.h);
+                let card_motion = if self.reduce_motion {
+                    Motion::instant()
+                } else {
+                    Motion::snappy()
+                };
                 card_el
-                    .with_spring(("mc-card-spring", token as usize), spring, move |el, scale| {
-                        let w = base_rect.w * scale;
-                        let h = base_rect.h * scale;
-                        let x = base_rect.x - (w - base_rect.w) * 0.5;
-                        let y = base_rect.y - (h - base_rect.h) * 0.5;
-                        el.left(px(x)).top(px(y)).w(px(w)).h(px(h))
-                    })
+                    .animate(
+                        ("mc-card-rect", token_id),
+                        target_anim,
+                        card_motion,
+                        |el, r| {
+                            el.left(px(r.x))
+                                .top(px(r.y))
+                                .w(px(r.w.max(1.0)))
+                                .h(px(r.h.max(1.0)))
+                        },
+                    )
                     .into_any_element()
             };
 
@@ -859,18 +928,21 @@ impl MissionControlView {
             )
     }
 
-    fn render_drag_ghost(&self) -> Option<gpui::AnyElement> {
-        let drag = self.drag.as_ref().filter(|d| d.active)?;
-        let aspect = (drag.preview_w / drag.preview_h.max(1.0)).clamp(0.5, 2.5);
-        // Shrink smoothly when hovering over the workspace strip!
-        let ghost_w = if drag.drop_target.is_some() {
-            136.0
-        } else {
-            210.0
-        };
-        let ghost_h = (ghost_w / aspect).clamp(76.0, 150.0);
+    fn render_drag_ghost(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let drag = self.drag.as_mut().filter(|d| d.active)?;
+        let (raw_w, raw_h) = drag.ghost_size.sample(window, cx);
+        let ghost_w = raw_w.clamp(96.0, 260.0);
+        let ghost_h = raw_h.clamp(60.0, 180.0);
+        let cur_x = drag.cur_x;
+        let cur_y = drag.cur_y;
+        let preview = drag.preview.clone();
+        let title = drag.title.clone();
 
-        let inner: gpui::AnyElement = if let Some(preview_img) = drag.preview.clone() {
+        let inner: gpui::AnyElement = if let Some(preview_img) = preview {
             img(ImageSource::Render(preview_img))
                 .w_full()
                 .h_full()
@@ -886,15 +958,15 @@ impl MissionControlView {
                 .px(px(8.0))
                 .text_size(px(11.5))
                 .text_color(rgb(self.palette.pill_text))
-                .child(SharedString::from(drag.title.clone()))
+                .child(SharedString::from(title))
                 .into_any_element()
         };
 
         Some(
             div()
                 .absolute()
-                .left(px(drag.cur_x - ghost_w * 0.5))
-                .top(px(drag.cur_y - ghost_h * 0.5))
+                .left(px(cur_x - ghost_w * 0.5))
+                .top(px(cur_y - ghost_h * 0.5))
                 .w(px(ghost_w))
                 .h(px(ghost_h))
                 .rounded(px(4.0))
@@ -1124,7 +1196,7 @@ impl Render for MissionControlView {
         );
 
         // Floating dragged window preview ghost on top of everything
-        if let Some(ghost) = self.render_drag_ghost() {
+        if let Some(ghost) = self.render_drag_ghost(window, cx) {
             root = root.child(ghost);
         }
 

@@ -213,6 +213,7 @@ fn main() -> ExitCode {
     let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
+        cx.set_reduce_motion(reduce_motion);
         let theme = HaikuTheme::from_system();
         let catalog = match &locale_override {
             Some(loc) => Catalog::for_locale(loc),

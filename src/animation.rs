@@ -612,6 +612,85 @@ pub fn needs_workspace_mode_sync(
     from_w != to_w || from_h != to_h || from_space != to_space
 }
 
+/// Computes the target `(width, height)` for the dragged window preview ghost,
+/// shrinking smoothly from `210 px` to `136 px` when hovering the workspace strip.
+pub fn drag_ghost_target_size(preview_w: f32, preview_h: f32, over_strip: bool) -> (f32, f32) {
+    let safe_w = if preview_w.is_finite() {
+        preview_w.max(1.0)
+    } else {
+        210.0
+    };
+    let safe_h = if preview_h.is_finite() {
+        preview_h.max(1.0)
+    } else {
+        130.0
+    };
+    let aspect = (safe_w / safe_h).clamp(0.5, 2.5);
+    let ghost_w = if over_strip { 136.0 } else { 210.0 };
+    let ghost_h = (ghost_w / aspect).clamp(76.0, 150.0);
+    (ghost_w, ghost_h)
+}
+
+/// Computes a card's centered scaled bounding rectangle for unified spring
+/// reflow + hover/focus lift when Mission Control is in `TimelinePhase::Open`.
+pub fn scaled_card_rect(base: Rect, scale: f32) -> Rect {
+    let bx = if base.x.is_finite() { base.x } else { 0.0 };
+    let by = if base.y.is_finite() { base.y } else { 0.0 };
+    let bw = if base.w.is_finite() { base.w.max(1.0) } else { 1.0 };
+    let bh = if base.h.is_finite() { base.h.max(1.0) } else { 1.0 };
+    let s = if scale.is_finite() {
+        scale.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    let w = (bw * s).max(1.0);
+    let h = (bh * s).max(1.0);
+    let x = bx - (w - bw) * 0.5;
+    let y = by - (h - bh) * 0.5;
+    Rect::new(x, y, w, h)
+}
+
+/// Tracks newly added workspace indices so only freshly created tiles play an
+/// appear glide while grid shrinks, workspace removals, slides, and exits
+/// cleanly clear the range and never replay stale transitions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddedWorkspaceTracker {
+    range: Option<(usize, usize, u64)>,
+    generation: u64,
+}
+
+impl AddedWorkspaceTracker {
+    pub const fn new() -> Self {
+        Self {
+            range: None,
+            generation: 0,
+        }
+    }
+
+    pub fn record_resize(&mut self, old_total: usize, new_total: usize) {
+        if new_total > old_total {
+            let next = self.generation.wrapping_add(1);
+            self.generation = if next == 0 { 1 } else { next };
+            self.range = Some((old_total, new_total, self.generation));
+        } else {
+            self.range = None;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.range = None;
+    }
+
+    pub fn appear_id_for(&self, ws_idx: usize) -> Option<u64> {
+        let (from, to, add_gen) = self.range?;
+        if ws_idx >= from && ws_idx < to {
+            Some((add_gen << 8) | (ws_idx as u64 & 0xFF))
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +931,63 @@ mod tests {
         assert!(needs_workspace_mode_sync(2048, 1280, 0x0008, 2048, 1280, 0x0005));
         assert!(!needs_workspace_mode_sync(2048, 1280, 0x0008, 2048, 1280, 0x0008));
         assert!(!needs_workspace_mode_sync(0, 0, 0, 2880, 1800, 0x0008));
+    }
+
+    #[test]
+    fn drag_ghost_target_size_shrinks_over_strip_and_guards_non_finite() {
+        let (w_out, h_out) = drag_ghost_target_size(640.0, 400.0, false);
+        let (w_in, h_in) = drag_ghost_target_size(640.0, 400.0, true);
+        assert_eq!(w_out, 210.0);
+        assert_eq!(w_in, 136.0);
+        assert!(h_in < h_out);
+        assert!((76.0..=150.0).contains(&h_out));
+        assert!((76.0..=150.0).contains(&h_in));
+
+        let (wn, hn) = drag_ghost_target_size(f32::NAN, f32::INFINITY, true);
+        assert!(wn.is_finite() && hn.is_finite() && wn > 0.0 && hn > 0.0);
+    }
+
+    #[test]
+    fn scaled_card_rect_expands_symmetrically_around_center() {
+        let base = Rect::new(100.0, 200.0, 400.0, 300.0);
+        let lifted = scaled_card_rect(base, 1.05);
+        assert!((lifted.w - 420.0).abs() < 0.01);
+        assert!((lifted.h - 315.0).abs() < 0.01);
+        assert!((lifted.x - 90.0).abs() < 0.01);
+        assert!((lifted.y - 192.5).abs() < 0.01);
+
+        let nan_safe = scaled_card_rect(base, f32::NAN);
+        assert_eq!(nan_safe, base);
+
+        let bad_base = scaled_card_rect(Rect::new(f32::NAN, f32::INFINITY, f32::NAN, -5.0), 1.2);
+        assert!(bad_base.x.is_finite() && bad_base.y.is_finite());
+        assert!(bad_base.w >= 1.0 && bad_base.h >= 1.0);
+    }
+
+    #[test]
+    fn added_workspace_tracker_clears_on_shrink_and_explicit_clear() {
+        let mut tracker = AddedWorkspaceTracker::new();
+        assert_eq!(tracker.appear_id_for(0), None);
+
+        tracker.record_resize(2, 3);
+        assert_eq!(tracker.appear_id_for(1), None);
+        let id1 = tracker.appear_id_for(2).expect("newly added ws 2");
+        assert_eq!(tracker.appear_id_for(3), None);
+
+        // Shrinking the grid clears stale added-workspace state immediately.
+        tracker.record_resize(3, 2);
+        assert_eq!(tracker.appear_id_for(2), None);
+
+        // Re-growing yields a fresh distinct generation ID.
+        tracker.record_resize(2, 4);
+        let id2 = tracker.appear_id_for(2).expect("ws 2 fresh gen");
+        let id3 = tracker.appear_id_for(3).expect("ws 3 fresh gen");
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+
+        // Explicit clear (slide / remove / exit) suppresses all appear IDs.
+        tracker.clear();
+        assert_eq!(tracker.appear_id_for(2), None);
+        assert_eq!(tracker.appear_id_for(3), None);
     }
 }
