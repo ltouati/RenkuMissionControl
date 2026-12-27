@@ -19,13 +19,26 @@ TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 MC_BIN="${MC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-mission-control}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 
-PACKAGE_TOOL="${PACKAGE_TOOL:-$TOOLS_DIR/package/package}"
+PACKAGE_TOOL="${PACKAGE_TOOL:-}"
+if [[ -z "$PACKAGE_TOOL" ]]; then
+  if [[ -x "$TOOLS_DIR/package/package" ]]; then
+    PACKAGE_TOOL="$TOOLS_DIR/package/package"
+  elif command -v package >/dev/null 2>&1; then
+    PACKAGE_TOOL="$(command -v package)"
+  else
+    echo "Error: Haiku 'package' tool not found (set PACKAGE_TOOL or HAIKU_BUILD)." >&2
+    exit 1
+  fi
+fi
+
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"
 RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
 SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
 
-export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
+  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+fi
 
 if [[ ! -f "$MC_BIN" ]]; then
   echo "Error: missing binary $MC_BIN. Build first with:" >&2
@@ -51,16 +64,20 @@ cp "$MC_BIN" "$STAGE_DIR/apps/RenkuMissionControl"
 chmod 0755 "$STAGE_DIR/apps/RenkuMissionControl"
 
 # Embed native Haiku HVIF icon, app_signature, app_flags & BFS attributes
-RSRC_TMP="$STAGE_DIR/RenkuMissionControl.rsrc"
-"$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
-"$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
-if [[ -x "$RESATTR_TOOL" ]]; then
-  "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
+  RSRC_TMP="$STAGE_DIR/RenkuMissionControl.rsrc"
+  "$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
+  "$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+  if [[ -x "$RESATTR_TOOL" ]]; then
+    "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+  fi
+  if [[ -x "$SETTYPE_TOOL" ]]; then
+    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/RenkuMissionControl"
+  fi
+  rm -f "$RSRC_TMP"
+else
+  echo "[INFO] Host rc/xres tools unavailable; packaging ELF binary without host-compiled .rsrc"
 fi
-if [[ -x "$SETTYPE_TOOL" ]]; then
-  "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/RenkuMissionControl"
-fi
-rm -f "$RSRC_TMP"
 
 ln -sf "../apps/RenkuMissionControl" "$STAGE_DIR/bin/renku-mission-control"
 ln -sf "../../../../apps/RenkuMissionControl" "$STAGE_DIR/data/deskbar/menu/Applications/Mission Control"
