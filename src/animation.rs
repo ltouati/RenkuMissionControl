@@ -8,8 +8,8 @@
 #![forbid(unsafe_code)]
 
 use crate::expose_layout::Rect;
-use keyframe::functions::{EaseInOutCubic, EaseInOutQuad, EaseOutCubic, EaseOutQuint, Hold, Linear};
-use keyframe::{AnimationSequence, ease, keyframes};
+use keyframe::ease;
+use keyframe::functions::{EaseInOutCubic, EaseInOutQuad, EaseOutCubic, EaseOutQuint, Linear};
 
 pub const ENTER_DURATION_SECS: f32 = 0.24;
 pub const EXIT_DURATION_SECS: f32 = 0.17;
@@ -251,25 +251,18 @@ impl MissionTimeline {
     }
 }
 
-/// Evaluates a 2-phase `keyframe::AnimationSequence` for staggered title pills:
-/// held invisible while windows separate (`0.0..0.38`), then eased in smoothly
-/// (`0.38..1.0`).
+/// Evaluates the staggered title pill curve with zero heap allocations:
+/// held invisible while windows separate (`0.0..=0.38`), then eased in smoothly
+/// (`0.38..=1.0`).
 fn sample_staggered_pill_sequence(u: f32) -> (f32, f32) {
-    let mut alpha_seq: AnimationSequence<f32> = keyframes![
-        (0.0, 0.0, Hold),
-        (0.0, 0.38, EaseOutCubic),
-        (1.0, 1.0, Linear)
-    ];
-    alpha_seq.advance_to(u as f64);
-
-    let mut rise_seq: AnimationSequence<f32> = keyframes![
-        (8.0, 0.0, Hold),
-        (8.0, 0.38, EaseOutCubic),
-        (0.0, 1.0, Linear)
-    ];
-    rise_seq.advance_to(u as f64);
-
-    (alpha_seq.now().clamp(0.0, 1.0), rise_seq.now())
+    const HOLD_END: f32 = 0.38;
+    if !u.is_finite() || u <= HOLD_END {
+        return (0.0, 8.0);
+    }
+    let t = ((u - HOLD_END) / (1.0 - HOLD_END)).clamp(0.0, 1.0);
+    let alpha = ease(EaseOutCubic, 0.0f32, 1.0f32, t).clamp(0.0, 1.0);
+    let rise = ease(EaseOutCubic, 8.0f32, 0.0f32, t);
+    (alpha, rise)
 }
 
 /// Tweens between two `Rect` frames using `keyframe::ease(Linear, ...)` on top

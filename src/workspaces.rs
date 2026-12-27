@@ -234,8 +234,16 @@ pub fn compute_workspace_strip(
     let total = grid.total();
     let show_add = grid.can_add_column();
 
-    let safe_sw = screen_w.max(480.0);
-    let safe_sh = screen_h.max(360.0);
+    let safe_sw = if screen_w.is_finite() {
+        screen_w.max(480.0)
+    } else {
+        1280.0
+    };
+    let safe_sh = if screen_h.is_finite() {
+        screen_h.max(360.0)
+    } else {
+        800.0
+    };
 
     // Compact labels when multi-row or dense single-row so text never clips.
     let desired_thumb_h: f32 = match rows {
@@ -344,10 +352,21 @@ pub fn compute_workspace_strip(
             let mut mini_windows = Vec::with_capacity(win_list.len());
             if rect.h >= 18.0 && rect.w >= 32.0 {
                 for &(wf, is_active) in win_list {
-                    let mx = ((wf.x / safe_sw) * rect.w).clamp(1.0, (rect.w - 6.0).max(1.0));
-                    let my = ((wf.y / safe_sh) * rect.h).clamp(1.0, (rect.h - 5.0).max(1.0));
-                    let mw = ((wf.w / safe_sw) * rect.w).clamp(6.0, (rect.w - mx - 1.0).max(4.0));
-                    let mh = ((wf.h / safe_sh) * rect.h).clamp(5.0, (rect.h - my - 1.0).max(4.0));
+                    if !wf.x.is_finite()
+                        || !wf.y.is_finite()
+                        || !wf.w.is_finite()
+                        || !wf.h.is_finite()
+                    {
+                        continue;
+                    }
+                    let max_mx = (rect.w - 7.0).max(1.0);
+                    let max_my = (rect.h - 6.0).max(1.0);
+                    let mx = ((wf.x / safe_sw) * rect.w).clamp(1.0, max_mx);
+                    let my = ((wf.y / safe_sh) * rect.h).clamp(1.0, max_my);
+                    let max_mw = (rect.w - mx - 1.0).max(6.0);
+                    let max_mh = (rect.h - my - 1.0).max(5.0);
+                    let mw = ((wf.w / safe_sw) * rect.w).clamp(6.0, max_mw);
+                    let mh = ((wf.h / safe_sh) * rect.h).clamp(5.0, max_mh);
                     mini_windows.push(MiniWindowRect {
                         rect: Rect::new(mx.round(), my.round(), mw.round(), mh.round()),
                         is_active,
@@ -579,5 +598,26 @@ mod tests {
         assert_eq!(slide_vector_for_transition(g41, 2, 1), (-1.0, 0.0));
         assert_eq!(slide_vector_for_transition(g22, 1, 2), (1.0, 0.0));
         assert_eq!(slide_vector_for_transition(g22, 0, 2), (0.0, 1.0));
+    }
+
+    #[test]
+    fn near_edge_and_non_finite_windows_never_panic_in_strip_mini_layout() {
+        // Reproduces CRIT-04: window parked near the right/bottom screen edge
+        // previously triggered `f32::clamp(min > max)` panic.
+        let windows = vec![vec![
+            (Rect::new(1900.0, 1060.0, 300.0, 200.0), true),
+            (Rect::new(2500.0, 1800.0, 10.0, 10.0), false),
+            (Rect::new(f32::NAN, 0.0, 100.0, 100.0), false),
+            (Rect::new(0.0, f32::INFINITY, 100.0, 100.0), false),
+        ]];
+        let layout =
+            compute_workspace_strip(1920.0, 1080.0, WorkspaceGrid::new(2, 1), 0, &windows);
+        assert_eq!(layout.tiles[0].mini_windows.len(), 2);
+        for mw in &layout.tiles[0].mini_windows {
+            assert!(mw.rect.x.is_finite() && mw.rect.y.is_finite());
+            assert!(mw.rect.w >= 6.0 && mw.rect.h >= 5.0);
+            assert!(mw.rect.right() <= layout.tiles[0].rect.w);
+            assert!(mw.rect.bottom() <= layout.tiles[0].rect.h);
+        }
     }
 }

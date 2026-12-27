@@ -7,7 +7,7 @@ description = "GPUI Mission Control / Exposé live window overview, workspace sw
 
 [[bin]]
 name = "renku-mission-control"
-path = "src/bin/renku-mission-control.rs"
+path = "src/bin/renku_mission_control/main.rs"
 
 [dependencies]
 gpui = { version = "0.3.0", default-features = false }

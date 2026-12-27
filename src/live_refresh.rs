@@ -119,7 +119,7 @@ pub struct PreviewCaptureUpdate {
 /// (eliminating CRIT-08 shutdown UAF).
 pub struct LiveRefreshWorker {
     cmd_tx: Option<mpsc::SyncSender<Vec<(i32, u64)>>>,
-    res_rx: mpsc::Receiver<Vec<PreviewCaptureUpdate>>,
+    res_rx: Option<mpsc::Receiver<Vec<PreviewCaptureUpdate>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -127,12 +127,45 @@ impl LiveRefreshWorker {
     #[must_use]
     pub fn spawn(max_w: u32, max_h: u32) -> Self {
         let mut session = PreviewCaptureSession::new(max_w, max_h);
-        Self::spawn_with_capture(move |token| session.capture(token))
+        Self::spawn_with_capture_hash(move |token, prev_hash| {
+            let (width, height, bgra_slice) = session.capture_borrowed(token)?;
+            let hash = sampled_bgra_hash(width, height, bgra_slice);
+            if hash == prev_hash {
+                return None;
+            }
+            Some(PreviewCaptureUpdate {
+                token,
+                preview: PreviewImage {
+                    width,
+                    height,
+                    bgra: bgra_slice.to_vec(),
+                },
+                hash,
+            })
+        })
     }
 
     pub fn spawn_with_capture<F>(mut capture_fn: F) -> Self
     where
         F: FnMut(i32) -> Option<PreviewImage> + Send + 'static,
+    {
+        Self::spawn_with_capture_hash(move |token, prev_hash| {
+            let cap = capture_fn(token)?;
+            let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+            if hash == prev_hash {
+                return None;
+            }
+            Some(PreviewCaptureUpdate {
+                token,
+                preview: cap,
+                hash,
+            })
+        })
+    }
+
+    fn spawn_with_capture_hash<F>(mut capture_if_changed: F) -> Self
+    where
+        F: FnMut(i32, u64) -> Option<PreviewCaptureUpdate> + Send + 'static,
     {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<Vec<(i32, u64)>>(1);
         let (res_tx, res_rx) = mpsc::sync_channel::<Vec<PreviewCaptureUpdate>>(2);
@@ -142,29 +175,28 @@ impl LiveRefreshWorker {
                 while let Ok(batch) = cmd_rx.recv() {
                     let mut changed = Vec::new();
                     for (token, prev_hash) in batch {
-                        if let Some(cap) = capture_fn(token) {
-                            let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
-                            if hash != prev_hash {
-                                changed.push(PreviewCaptureUpdate {
-                                    token,
-                                    preview: cap,
-                                    hash,
-                                });
-                            }
+                        if let Some(update) = capture_if_changed(token, prev_hash) {
+                            changed.push(update);
                         }
                     }
-                    if !changed.is_empty() && res_tx.send(changed).is_err() {
-                        break;
+                    if !changed.is_empty() {
+                        match res_tx.try_send(changed) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                // Drop stale frame cleanly instead of blocking shutdown.
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
                     }
                 }
-                // `capture_fn` (and any owned PreviewCaptureSession) drops right
-                // here on the worker thread BEFORE `join()` returns!
+                // `capture_if_changed` (and any owned PreviewCaptureSession) drops
+                // right here on the worker thread BEFORE `join()` returns.
             })
             .ok();
 
         Self {
             cmd_tx: if join.is_some() { Some(cmd_tx) } else { None },
-            res_rx,
+            res_rx: Some(res_rx),
             join,
         }
     }
@@ -183,16 +215,20 @@ impl LiveRefreshWorker {
     /// Drains all completed preview updates without blocking.
     pub fn drain_updates(&self) -> Vec<PreviewCaptureUpdate> {
         let mut all = Vec::new();
-        while let Ok(mut batch) = self.res_rx.try_recv() {
-            all.append(&mut batch);
+        if let Some(rx) = &self.res_rx {
+            while let Ok(mut batch) = rx.try_recv() {
+                all.append(&mut batch);
+            }
         }
         all
     }
 
-    /// Closes the command channel and synchronously joins the worker thread so
-    /// owned native `BBitmap` resources are released before `BApplication` exits.
+    /// Closes both command and result channels and synchronously joins the
+    /// worker thread so owned native `BBitmap` resources are released before
+    /// `BApplication` exits without ever deadlocking on a full result queue.
     pub fn shutdown(&mut self) {
         self.cmd_tx.take();
+        self.res_rx.take();
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -296,5 +332,29 @@ mod tests {
         // Synchronous shutdown guarantees owned resources drop before returning (CRIT-08)
         worker.shutdown();
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn live_refresh_worker_shutdown_never_deadlocks_when_result_channel_is_full() {
+        let mut seq = 0u8;
+        let mut worker = LiveRefreshWorker::spawn_with_capture(move |tok| {
+            seq = seq.wrapping_add(1);
+            Some(PreviewImage {
+                width: 4,
+                height: 4,
+                bgra: vec![tok.wrapping_add(seq as i32) as u8; 64],
+            })
+        });
+        // Fill the capacity-2 result channel past full WITHOUT draining
+        for i in 1..=6 {
+            let _ = worker.try_submit(vec![(i, 0)]);
+            thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let start = std::time::Instant::now();
+        worker.shutdown();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "shutdown must not deadlock on a full result channel"
+        );
     }
 }

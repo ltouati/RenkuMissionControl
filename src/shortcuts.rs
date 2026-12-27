@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bridge;
+use crate::{bridge, instance};
 use std::path::Path;
 
 pub const DEFAULT_SHORTCUTS_PATH: &str = "/boot/home/config/settings/shortcuts_settings";
@@ -133,29 +133,29 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
 }
 
 pub fn install_shortcuts() -> Result<Vec<String>, String> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    let user_bin = home.join("config/apps/RenkuMissionControl");
+    let shortcuts_path = home.join("config/settings/shortcuts_settings");
+    let shortcuts_path_str = shortcuts_path.to_string_lossy().into_owned();
     let bin = resolve_binary(
         "/boot/system/apps/RenkuMissionControl",
-        "/boot/home/config/apps/RenkuMissionControl",
+        &user_bin.to_string_lossy(),
     );
     let bindings = default_mission_control_shortcuts(&bin);
     let mut out = Vec::with_capacity(bindings.len());
-    // Hold one serialized lock around the shortcuts_settings batch update so
-    // concurrent runs cannot interleave read-modify-write passes (MC-H2).
-    let lock_path = renku_kit::user_home_dir("/boot/home")
-        .join("config/cache/RenkuMissionControl/shortcuts.lock");
-    let _batch_lock = lock_path.parent().and_then(|p| {
-        let _ = renku_kit::create_private_dir_all(p);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let f = opts.open(&lock_path).ok()?;
-        f.lock().ok()?;
-        Some(f)
-    });
+    // Hold one serialized O_NOFOLLOW/0600 lock around the shortcuts_settings
+    // batch update, failing closed on symlink/IO errors (MC-H2).
+    let lock_path = home.join("config/cache/RenkuMissionControl/shortcuts.lock");
+    let batch_lock = instance::open_lock_file(&lock_path)
+        .map_err(|e| format!("failed to open shortcuts lock {}: {e}", lock_path.display()))?;
+    batch_lock
+        .lock()
+        .map_err(|e| format!("failed to lock shortcuts file {}: {e}", lock_path.display()))?;
 
     for b in bindings {
         let argv_refs: Vec<&str> = b.argv.iter().map(String::as_str).collect();
         if bridge::install_global_shortcut(
-            DEFAULT_SHORTCUTS_PATH,
+            &shortcuts_path_str,
             &b.command_display,
             &argv_refs,
             &b.match_substr,

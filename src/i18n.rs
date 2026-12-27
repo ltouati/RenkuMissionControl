@@ -6,9 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use renku_kit::{read_bounded_file_nofollow, safe_locale_code};
+use renku_kit::{read_bounded_file_nofollow, safe_locale_code, user_home_dir};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 
 const MAX_CATKEYS_BYTES: usize = 64 * 1024;
 const EN_CATKEYS: &str = include_str!("../data/locale/catalogs/en.catkeys");
@@ -44,15 +44,16 @@ impl Catalog {
         let mut cat = Self::parse_catkeys(builtin);
         cat.locale = lang.clone();
 
+        let home = user_home_dir("/boot/home");
         for disk_path in [
-            format!(
+            PathBuf::from(format!(
                 "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/{lang}.catkeys"
-            ),
-            format!(
-                "/boot/home/config/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/{lang}.catkeys"
-            ),
+            )),
+            home.join(format!(
+                "config/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/{lang}.catkeys"
+            )),
         ] {
-            if let Ok(text) = read_bounded_file_nofollow(Path::new(&disk_path), MAX_CATKEYS_BYTES) {
+            if let Ok(text) = read_bounded_file_nofollow(&disk_path, MAX_CATKEYS_BYTES) {
                 cat.entries.extend(Self::parse_catkeys(&text).entries);
             }
         }

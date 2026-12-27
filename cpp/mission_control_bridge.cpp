@@ -252,6 +252,8 @@ struct McDesktopMetrics {
 	uint8_t desktop_bg_g;
 	uint8_t desktop_bg_b;
 };
+static_assert(sizeof(McDesktopMetrics) == 28, "McDesktopMetrics ABI mismatch");
+static_assert(offsetof(McDesktopMetrics, has_deskbar) == 24, "McDesktopMetrics::has_deskbar offset");
 
 struct McWindowInfo {
 	int32_t token;
@@ -266,6 +268,10 @@ struct McWindowInfo {
 	char title[256];
 	char app_name[128];
 };
+static_assert(sizeof(McWindowInfo) == 416, "McWindowInfo ABI mismatch");
+static_assert(offsetof(McWindowInfo, frame_x) == 12, "McWindowInfo::frame_x offset");
+static_assert(offsetof(McWindowInfo, title) == 30, "McWindowInfo::title offset");
+static_assert(offsetof(McWindowInfo, app_name) == 286, "McWindowInfo::app_name offset");
 
 static bool
 find_visible_deskbar_window(int32 workspace, int32* outToken, BRect* outFrame)

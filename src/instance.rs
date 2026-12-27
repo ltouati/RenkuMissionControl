@@ -29,6 +29,7 @@ pub struct SlideLock {
 pub enum ToggleAction {
     Run,
     ClosedExisting,
+    Failed,
 }
 
 fn cache_dir() -> PathBuf {
@@ -43,11 +44,13 @@ pub fn slide_lock_path() -> PathBuf {
     cache_dir().join("slide.lock")
 }
 
-pub fn acquire_slide_lock() -> Option<SlideLock> {
+pub fn acquire_slide_lock() -> Result<SlideLock, String> {
     let path = slide_lock_path();
-    let file = open_lock_file(&path).ok()?;
-    file.lock().ok()?;
-    Some(SlideLock { _file: file })
+    let file = open_lock_file(&path)
+        .map_err(|e| format!("failed to open slide lock {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("failed to acquire slide lock {}: {e}", path.display()))?;
+    Ok(SlideLock { _file: file })
 }
 
 /// Reads the verified PID of a running Mission Control Exposé instance, if any.
@@ -133,11 +136,13 @@ pub fn toggle_acquire_with(
     {
         let _ = create_private_dir_all(parent);
     }
-    // Serialize rapid concurrent F3/Ctrl+Up launches using a sibling flock file.
-    let lock_path = path.with_extension("lock");
-    let mutex_file = open_lock_file(&lock_path).ok();
-    if let Some(ref f) = mutex_file {
-        let _ = f.lock();
+    // Serialize rapid concurrent F3/Ctrl+Up launches using a sibling O_NOFOLLOW flock file.
+    let mutex_path = path.with_extension("mutex");
+    let Ok(mutex_file) = open_lock_file(&mutex_path) else {
+        return (ToggleAction::Failed, None);
+    };
+    if mutex_file.lock().is_err() {
+        return (ToggleAction::Failed, None);
     }
 
     if dismiss_if_running_with(&path, is_owner_alive, terminate) {
@@ -145,21 +150,32 @@ pub fn toggle_acquire_with(
     }
 
     if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
+        && !meta.file_type().is_file()
     {
-        return (ToggleAction::Run, None);
+        return (ToggleAction::Failed, None);
     }
+
+    // Hold a long-lived kernel try_lock() for the full lifetime of `InstanceLock`
+    // so a concurrent peer can never run simultaneously even if the PID file is stale.
+    let hold_path = path.with_extension("lock");
+    let Ok(hold_file) = open_lock_file(&hold_path) else {
+        return (ToggleAction::Failed, None);
+    };
+    if hold_file.try_lock().is_err() {
+        return (ToggleAction::ClosedExisting, None);
+    }
+
     let pid_text = format!("{}\n", std::process::id());
     if atomic_write_private(&path, pid_text.as_bytes()).is_ok() {
         (
             ToggleAction::Run,
             Some(InstanceLock {
                 path,
-                _hold_file: None,
+                _hold_file: Some(hold_file),
             }),
         )
     } else {
-        (ToggleAction::Run, None)
+        (ToggleAction::Failed, None)
     }
 }
 
@@ -173,7 +189,7 @@ impl Drop for InstanceLock {
     }
 }
 
-fn open_lock_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -280,7 +296,8 @@ mod tests {
             std::os::unix::fs::symlink(&victim, &link).unwrap();
             assert!(!is_other_instance_running(&link));
             assert!(!dismiss_if_running(&link));
-            let (_, sym_guard) = toggle_acquire(link.clone());
+            let (sym_act, sym_guard) = toggle_acquire(link.clone());
+            assert_eq!(sym_act, ToggleAction::Failed);
             assert!(sym_guard.is_none());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
 
