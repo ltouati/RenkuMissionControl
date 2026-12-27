@@ -7,14 +7,22 @@
 //! unrelated processes.
 
 use renku_kit::{atomic_write_private, create_private_dir_all, read_bounded_file_nofollow, user_home_dir};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+struct FileUnlockGuard(File);
+
+impl Drop for FileUnlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
-    _hold_file: Option<File>,
+    hold_file: Option<File>,
 }
 
 /// Exclusive serialization lock for native workspace slide transitions so rapid
@@ -22,7 +30,13 @@ pub struct InstanceLock {
 /// overlapping overlay windows.
 #[derive(Debug)]
 pub struct SlideLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for SlideLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +64,7 @@ pub fn acquire_slide_lock() -> Result<SlideLock, String> {
         .map_err(|e| format!("failed to open slide lock {}: {e}", path.display()))?;
     file.lock()
         .map_err(|e| format!("failed to acquire slide lock {}: {e}", path.display()))?;
-    Ok(SlideLock { _file: file })
+    Ok(SlideLock { file })
 }
 
 /// Reads the verified PID of a running Mission Control Exposé instance, if any.
@@ -144,6 +158,7 @@ pub fn toggle_acquire_with(
     if mutex_file.lock().is_err() {
         return (ToggleAction::Failed, None);
     }
+    let _mutex_guard = FileUnlockGuard(mutex_file);
 
     if dismiss_if_running_with(&path, is_owner_alive, terminate) {
         return (ToggleAction::ClosedExisting, None);
@@ -161,8 +176,18 @@ pub fn toggle_acquire_with(
     let Ok(hold_file) = open_lock_file(&hold_path) else {
         return (ToggleAction::Failed, None);
     };
-    if hold_file.try_lock().is_err() {
-        return (ToggleAction::ClosedExisting, None);
+    match hold_file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return (ToggleAction::ClosedExisting, None);
+        }
+        Err(TryLockError::Error(err)) => {
+            eprintln!(
+                "[RenkuMissionControl] lock error on {}: {err}",
+                hold_path.display()
+            );
+            return (ToggleAction::Failed, None);
+        }
     }
 
     let pid_text = format!("{}\n", std::process::id());
@@ -171,20 +196,31 @@ pub fn toggle_acquire_with(
             ToggleAction::Run,
             Some(InstanceLock {
                 path,
-                _hold_file: Some(hold_file),
+                hold_file: Some(hold_file),
             }),
         )
     } else {
+        let _ = hold_file.unlock();
         (ToggleAction::Failed, None)
     }
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        // Serialize PID-file cleanup and hold_file unlock under `overlay.mutex`
+        // so concurrent launches never race between unlink and re-acquire (MC-H1).
+        let mutex_path = self.path.with_extension("mutex");
+        let _mutex_guard = open_lock_file(&mutex_path).ok().and_then(|f| {
+            f.lock().ok()?;
+            Some(FileUnlockGuard(f))
+        });
         if let Ok(raw) = read_bounded_file_nofollow(&self.path, 32)
             && raw.trim().parse::<u32>().ok() == Some(std::process::id())
         {
             let _ = fs::remove_file(&self.path);
+        }
+        if let Some(hold) = self.hold_file.take() {
+            let _ = hold.unlock();
         }
     }
 }
@@ -200,7 +236,8 @@ pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let f = opts.open(path)?;
     if !f.metadata()?.is_file() {
@@ -285,7 +322,16 @@ mod tests {
         assert_eq!(act, ToggleAction::Run);
         assert!(guard.is_some());
         assert!(path.exists());
+        // Second concurrent acquire while hold_file is locked must return ClosedExisting
+        let (dup_act, dup_guard) = toggle_acquire_with(path.clone(), |_| false, |_| {});
+        assert_eq!(dup_act, ToggleAction::ClosedExisting);
+        assert!(dup_guard.is_none());
         drop(guard);
+        assert!(!path.exists());
+        // After drop (serialized unlock under overlay.mutex), re-acquire succeeds immediately
+        let (re_act, re_guard) = toggle_acquire(path.clone());
+        assert_eq!(re_act, ToggleAction::Run);
+        drop(re_guard);
         assert!(!path.exists());
 
         #[cfg(unix)]

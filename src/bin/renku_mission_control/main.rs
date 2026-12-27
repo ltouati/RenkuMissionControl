@@ -277,6 +277,7 @@ fn main() -> ExitCode {
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 eprintln!("[RenkuMissionControl] MissionControlView open_window failed: {err:#}");
+                bridge::keep_window_previews(false);
                 cx.update(|cx| cx.quit());
             }
         })

@@ -33,6 +33,7 @@
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sys/stat.h>
@@ -88,6 +89,16 @@ extern status_t keep_window_previews(bool keep);
 namespace {
 
 static constexpr int32 kMaxScreenDim = 16384;
+static constexpr off_t kMaxShortcutsFileBytes = 4LL * 1024LL * 1024LL;
+
+static inline int32
+clamp_f32_to_i32(float v, int32 lo, int32 hi)
+{
+	if (!std::isfinite(v))
+		return lo;
+	float clamped = std::clamp(v, static_cast<float>(lo), static_cast<float>(hi));
+	return static_cast<int32>(clamped);
+}
 
 struct ScopedBApp {
 	BApplication* owned = nullptr;
@@ -152,8 +163,8 @@ is_candidate_window(const client_window_info* info, team_id selfTeam,
 		return false;
 	if (info->show_hide_level > 0 && !info->is_mini)
 		return false;
-	int32 w = info->window_right - info->window_left;
-	int32 h = info->window_bottom - info->window_top;
+	int64_t w = static_cast<int64_t>(info->window_right) - static_cast<int64_t>(info->window_left);
+	int64_t h = static_cast<int64_t>(info->window_bottom) - static_cast<int64_t>(info->window_top);
 	if (w < 40 || h < 30)
 		return false;
 	if (is_ignored_team(info->team, selfTeam, outAppName, appNameCap))
@@ -306,8 +317,12 @@ find_visible_deskbar_window(int32 workspace, int32* outToken, BRect* outFrame)
 			float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
 			float fx = static_cast<float>(info->window_left) - b;
 			float fy = static_cast<float>(info->window_top) - b - t;
-			float fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
-			float fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
+			int64_t rawW = static_cast<int64_t>(info->window_right)
+				- static_cast<int64_t>(info->window_left) + 1;
+			int64_t rawH = static_cast<int64_t>(info->window_bottom)
+				- static_cast<int64_t>(info->window_top) + 1;
+			float fw = static_cast<float>(std::clamp<int64_t>(rawW, 0, 32768)) + b * 2.0f;
+			float fh = static_cast<float>(std::clamp<int64_t>(rawH, 0, 32768)) + b * 2.0f + t;
 			float area = fw * fh;
 			if (fw > 0.0f && fh > 0.0f && area > bestArea) {
 				bestArea = area;
@@ -558,12 +573,14 @@ renku_mc_list_windows(int32_t workspace, McWindowInfo* out, int32_t max_count)
 
 		float border = info->border_size > 0.0f ? info->border_size : 0.0f;
 		float tab = info->tab_height > 0.0f ? info->tab_height : 0.0f;
+		int64_t rawW = static_cast<int64_t>(info->window_right)
+			- static_cast<int64_t>(info->window_left) + 1;
+		int64_t rawH = static_cast<int64_t>(info->window_bottom)
+			- static_cast<int64_t>(info->window_top) + 1;
 		dst.frame_x = static_cast<float>(info->window_left) - border;
 		dst.frame_y = static_cast<float>(info->window_top) - border - tab;
-		dst.frame_w = static_cast<float>(info->window_right - info->window_left + 1)
-			+ border * 2.0f;
-		dst.frame_h = static_cast<float>(info->window_bottom - info->window_top + 1)
-			+ border * 2.0f + tab;
+		dst.frame_w = static_cast<float>(std::clamp<int64_t>(rawW, 0, 32768)) + border * 2.0f;
+		dst.frame_h = static_cast<float>(std::clamp<int64_t>(rawH, 0, 32768)) + border * 2.0f + tab;
 		dst.is_minimized = info->is_mini ? 1 : 0;
 		dst.is_active = (!sawFrontVisible && !info->is_mini) ? 1 : 0;
 		if (!info->is_mini)
@@ -602,8 +619,8 @@ capture_window_preview_into(BBitmap& bitmap, int32_t token, int32_t max_w,
 		return -3;
 	}
 
-	int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, max_w);
-	int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, max_h);
+	int32 uw = clamp_f32_to_i32(std::ceil(used.right) + 1.0f, 1, max_w);
+	int32 uh = clamp_f32_to_i32(std::ceil(used.bottom) + 1.0f, 1, max_h);
 
 	uint64_t needed = static_cast<uint64_t>(uw) * static_cast<uint64_t>(uh) * 4ULL;
 	if (needed == 0 || needed > static_cast<uint64_t>(out_cap))
@@ -770,6 +787,11 @@ renku_mc_move_window_to_workspace(int32_t token, int32_t workspace)
 int32_t
 renku_mc_snap_active_window(float left, float top, float right, float bottom)
 {
+	if (!std::isfinite(left) || !std::isfinite(top)
+		|| !std::isfinite(right) || !std::isfinite(bottom)
+		|| right < left || bottom < top) {
+		return -1;
+	}
 	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-CLI");
 	SnapWindowFn snapFn = resolve_snap_window();
 	if (snapFn == nullptr)
@@ -827,24 +849,50 @@ renku_mc_install_global_shortcut(const char* settings_path,
 		return -1;
 	}
 
-	// Fail closed on read/unflatten errors so a transient error or corrupt
-	// file never silently wipes all existing user global shortcuts (MC-H2).
+	// Fail closed on symlink/read/unflatten errors so a transient error, symlink,
+	// or corrupt file never silently wipes all existing user global shortcuts (MC-H2, MC-L7).
 	BMessage existing;
 	{
-		BEntry entry(settings_path, true);
-		if (entry.InitCheck() != B_OK)
-			return -5;
-		if (entry.Exists()) {
-			if (!entry.IsFile())
+		int rfd = open(settings_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (rfd < 0) {
+			if (errno != ENOENT)
 				return -5;
-			BFile readFile(&entry, B_READ_ONLY);
-			if (readFile.InitCheck() != B_OK)
+		} else {
+			struct stat st = {};
+			if (fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)
+				|| st.st_size < 0 || st.st_size > kMaxShortcutsFileBytes) {
+				close(rfd);
 				return -5;
-			off_t fileSize = 0;
-			if (readFile.GetSize(&fileSize) != B_OK)
-				return -5;
-			if (fileSize > 0 && existing.Unflatten(&readFile) != B_OK)
-				return -6;
+			}
+			if (st.st_size > 0) {
+				size_t fileSize = static_cast<size_t>(st.st_size);
+				std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[fileSize]);
+				if (!buf) {
+					close(rfd);
+					return -5;
+				}
+				size_t totalRead = 0;
+				while (totalRead < fileSize) {
+					ssize_t n = read(rfd, buf.get() + totalRead, fileSize - totalRead);
+					if (n < 0) {
+						if (errno == EINTR)
+							continue;
+						close(rfd);
+						return -5;
+					}
+					if (n == 0)
+						break;
+					totalRead += static_cast<size_t>(n);
+				}
+				close(rfd);
+				if (totalRead > 0) {
+					BMemoryIO mem(buf.get(), totalRead);
+					if (existing.Unflatten(&mem) != B_OK)
+						return -6;
+				}
+			} else {
+				close(rfd);
+			}
 		}
 	}
 
@@ -900,7 +948,7 @@ renku_mc_install_global_shortcut(const char* settings_path,
 			static_cast<int>(getpid()),
 			static_cast<unsigned long long>(seq));
 		fd = open(tmpPath.String(),
-			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 		if (fd >= 0)
 			break;
 		if (errno != EEXIST)
@@ -924,6 +972,10 @@ renku_mc_install_global_shortcut(const char* settings_path,
 	if (ok && fsync(fd) != 0)
 		ok = false;
 	if (close(fd) != 0)
+		ok = false;
+
+	struct stat targetSt = {};
+	if (ok && lstat(settings_path, &targetSt) == 0 && S_ISLNK(targetSt.st_mode))
 		ok = false;
 
 	if (!ok) {
@@ -1155,44 +1207,45 @@ renku_mc_capture_screen_scaled(int32_t max_w, int32_t max_h, uint8_t* out_bgra,
 	}
 
 	const uint8_t* src = static_cast<const uint8_t*>(bmp->Bits());
-	int32 sbpr = bmp->BytesPerRow();
+	size_t sbpr = static_cast<size_t>(bmp->BytesPerRow());
 	if (dw == sw && dh == sh) {
 		for (int32 y = 0; y < dh; y++) {
-			const uint8_t* srow = src + y * sbpr;
-			uint8_t* drow = out_bgra + static_cast<size_t>(y) * dw * 4;
-			std::memcpy(drow, srow, static_cast<size_t>(dw) * 4);
+			const uint8_t* srow = src + static_cast<size_t>(y) * sbpr;
+			uint8_t* drow = out_bgra + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4u;
+			std::memcpy(drow, srow, static_cast<size_t>(dw) * 4u);
 			for (int32 x = 0; x < dw; x++)
-				drow[x * 4 + 3] = 255;
+				drow[static_cast<size_t>(x) * 4u + 3u] = 255;
 		}
 	} else {
 		// Fast 2x2 bilinear sample downscale for crisp text & zero stair-stepping.
 		for (int32 y = 0; y < dh; y++) {
 			float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(sh)
 				/ static_cast<float>(dh) - 0.5f;
-			int32 y0 = std::clamp<int32>(static_cast<int32>(std::floor(fy)), 0, sh - 1);
+			int32 y0 = clamp_f32_to_i32(std::floor(fy), 0, sh - 1);
 			int32 y1 = std::min<int32>(y0 + 1, sh - 1);
 			uint32_t wy = static_cast<uint32_t>(std::clamp(fy - y0, 0.0f, 1.0f) * 256.0f);
 			uint32_t iwy = 256 - wy;
-			const uint8_t* r0 = src + y0 * sbpr;
-			const uint8_t* r1 = src + y1 * sbpr;
-			uint8_t* drow = out_bgra + static_cast<size_t>(y) * dw * 4;
+			const uint8_t* r0 = src + static_cast<size_t>(y0) * sbpr;
+			const uint8_t* r1 = src + static_cast<size_t>(y1) * sbpr;
+			uint8_t* drow = out_bgra + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4u;
 			for (int32 x = 0; x < dw; x++) {
 				float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(sw)
 					/ static_cast<float>(dw) - 0.5f;
-				int32 x0 = std::clamp<int32>(static_cast<int32>(std::floor(fx)), 0, sw - 1);
+				int32 x0 = clamp_f32_to_i32(std::floor(fx), 0, sw - 1);
 				int32 x1 = std::min<int32>(x0 + 1, sw - 1);
 				uint32_t wx = static_cast<uint32_t>(std::clamp(fx - x0, 0.0f, 1.0f) * 256.0f);
 				uint32_t iwx = 256 - wx;
-				const uint8_t* p00 = r0 + x0 * 4;
-				const uint8_t* p10 = r0 + x1 * 4;
-				const uint8_t* p01 = r1 + x0 * 4;
-				const uint8_t* p11 = r1 + x1 * 4;
+				const uint8_t* p00 = r0 + static_cast<size_t>(x0) * 4u;
+				const uint8_t* p10 = r0 + static_cast<size_t>(x1) * 4u;
+				const uint8_t* p01 = r1 + static_cast<size_t>(x0) * 4u;
+				const uint8_t* p11 = r1 + static_cast<size_t>(x1) * 4u;
 				for (int c = 0; c < 3; c++) {
 					uint32_t top = p00[c] * iwx + p10[c] * wx;
 					uint32_t bot = p01[c] * iwx + p11[c] * wx;
-					drow[x * 4 + c] = static_cast<uint8_t>((top * iwy + bot * wy + 32768) >> 16);
+					drow[static_cast<size_t>(x) * 4u + static_cast<size_t>(c)] =
+						static_cast<uint8_t>((top * iwy + bot * wy + 32768) >> 16);
 				}
-				drow[x * 4 + 3] = 255;
+				drow[static_cast<size_t>(x) * 4u + 3u] = 255;
 			}
 		}
 	}
@@ -1246,8 +1299,12 @@ renku_mc_capture_special_window(int32_t kind, int32_t max_w, int32_t max_h,
 				float t = info->tab_height > 0.0f ? info->tab_height : 0.0f;
 				fx = static_cast<float>(info->window_left) - b;
 				fy = static_cast<float>(info->window_top) - b - t;
-				fw = static_cast<float>(info->window_right - info->window_left + 1) + b * 2.0f;
-				fh = static_cast<float>(info->window_bottom - info->window_top + 1) + b * 2.0f + t;
+				int64_t rawW = static_cast<int64_t>(info->window_right)
+					- static_cast<int64_t>(info->window_left) + 1;
+				int64_t rawH = static_cast<int64_t>(info->window_bottom)
+					- static_cast<int64_t>(info->window_top) + 1;
+				fw = static_cast<float>(std::clamp<int64_t>(rawW, 0, 32768)) + b * 2.0f;
+				fh = static_cast<float>(std::clamp<int64_t>(rawH, 0, 32768)) + b * 2.0f + t;
 				free(info);
 				break;
 			}
@@ -1605,8 +1662,8 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 			if (BPrivate::get_window_preview(desktopToken, &deskBmp,
 					BPrivate::WINDOW_PREVIEW_FIT, &used) == B_OK && used.IsValid()
 				&& std::isfinite(used.right) && std::isfinite(used.bottom)) {
-				int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, sw);
-				int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, sh);
+				int32 uw = clamp_f32_to_i32(std::ceil(used.right) + 1.0f, 1, sw);
+				int32 uh = clamp_f32_to_i32(std::ceil(used.bottom) + 1.0f, 1, sh);
 				blend_rgba_onto_rgb32(&deskBmp, 0, 0, bmp, 0, 0, uw, uh);
 			}
 		}
@@ -1622,8 +1679,8 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 			|| !std::isfinite(w.frame_x) || !std::isfinite(w.frame_y)) {
 			continue;
 		}
-		int32 ww = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_w)), 16, sw);
-		int32 wh = std::clamp<int32>(static_cast<int32>(std::ceil(w.frame_h)), 16, sh);
+		int32 ww = clamp_f32_to_i32(std::ceil(w.frame_w), 16, sw);
+		int32 wh = clamp_f32_to_i32(std::ceil(w.frame_h), 16, sh);
 		BBitmap winBmp(BRect(0, 0, static_cast<float>(ww - 1), static_cast<float>(wh - 1)),
 			B_RGBA32);
 		if (winBmp.InitCheck() != B_OK || winBmp.Bits() == nullptr)
@@ -1634,11 +1691,11 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 				BPrivate::WINDOW_PREVIEW_FIT | BPrivate::WINDOW_PREVIEW_DECORATOR,
 				&used) == B_OK && used.IsValid()
 			&& std::isfinite(used.right) && std::isfinite(used.bottom)) {
-			int32 uw = std::clamp<int32>(static_cast<int32>(std::ceil(used.right)) + 1, 1, ww);
-			int32 uh = std::clamp<int32>(static_cast<int32>(std::ceil(used.bottom)) + 1, 1, wh);
-			blend_rgba_onto_rgb32(&winBmp, 0, 0, bmp,
-				static_cast<int32>(std::round(w.frame_x)),
-				static_cast<int32>(std::round(w.frame_y)), uw, uh);
+			int32 uw = clamp_f32_to_i32(std::ceil(used.right) + 1.0f, 1, ww);
+			int32 uh = clamp_f32_to_i32(std::ceil(used.bottom) + 1.0f, 1, wh);
+			int32 dstX = clamp_f32_to_i32(std::round(w.frame_x), -kMaxScreenDim, kMaxScreenDim);
+			int32 dstY = clamp_f32_to_i32(std::round(w.frame_y), -kMaxScreenDim, kMaxScreenDim);
+			blend_rgba_onto_rgb32(&winBmp, 0, 0, bmp, dstX, dstY, uw, uh);
 		}
 	}
 	return bmp;
@@ -1762,8 +1819,8 @@ render_slide_frame_into_backbuffer(BBitmap* backBmp, BView* backView,
 	const char* label, int32 displayWs, int32 totalWs, bool isDark, float pillAlpha)
 {
 	static constexpr uint32_t kGutterBgra = 0xFF0B1018u;
-	int32 odx = static_cast<int32>(std::round(outDx));
-	int32 ody = static_cast<int32>(std::round(outDy));
+	int32 odx = clamp_f32_to_i32(std::round(outDx), -kMaxScreenDim * 2, kMaxScreenDim * 2);
+	int32 ody = clamp_f32_to_i32(std::round(outDy), -kMaxScreenDim * 2, kMaxScreenDim * 2);
 
 	// Clear gutter / uncovered margins cleanly first
 	if (bouncing) {
@@ -1777,8 +1834,8 @@ render_slide_frame_into_backbuffer(BBitmap* backBmp, BView* backView,
 			fill_bitmap_rect(backBmp, 0, sh + ody, sw, -ody, kGutterBgra);
 		blit_bitmap_rect(fromBmp, 0, 0, backBmp, odx, ody, sw, sh);
 	} else {
-		int32 idx = static_cast<int32>(std::round(inDx));
-		int32 idy = static_cast<int32>(std::round(inDy));
+		int32 idx = clamp_f32_to_i32(std::round(inDx), -kMaxScreenDim * 2, kMaxScreenDim * 2);
+		int32 idy = clamp_f32_to_i32(std::round(inDy), -kMaxScreenDim * 2, kMaxScreenDim * 2);
 
 		// Horizontal or vertical gutter strip
 		if (idx != odx) {
@@ -1820,6 +1877,10 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	ScopedBApp app("application/x-vnd.RenkuOS-MissionControl-Slide");
 	if (be_app == nullptr)
 		return -1;
+	dir_x = std::isfinite(dir_x) ? std::clamp(dir_x, -1.0f, 1.0f) : 0.0f;
+	dir_y = std::isfinite(dir_y) ? std::clamp(dir_y, -1.0f, 1.0f) : 0.0f;
+	if (!std::isfinite(preview_progress))
+		preview_progress = -1.0f;
 
 	// Resolve real layout/current workspace if caller passed sentinel -2
 	int32 curWs = (from_ws >= 0) ? from_ws : current_workspace();
@@ -1876,7 +1937,8 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 		} else {
 			BounceWorkspaceEdgeFn fn = resolve_bounce_workspace_edge();
 			if (fn != nullptr)
-				fn(static_cast<int32>(std::round(dir_x)), static_cast<int32>(std::round(dir_y)));
+				fn(clamp_f32_to_i32(std::round(dir_x), -1, 1),
+					clamp_f32_to_i32(std::round(dir_y), -1, 1));
 		}
 		return 0;
 	}

@@ -23,12 +23,29 @@ pub struct Catalog {
     entries: HashMap<String, String>,
 }
 
+fn resolve_posix_locale(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> String {
+    lc_all
+        .filter(|s| !s.is_empty())
+        .or_else(|| lc_messages.filter(|s| !s.is_empty()))
+        .or_else(|| lang.filter(|s| !s.is_empty()))
+        .unwrap_or("en_US.UTF-8")
+        .to_string()
+}
+
 impl Catalog {
     pub fn from_system_locale() -> Self {
-        let locale = std::env::var("LC_MESSAGES")
-            .or_else(|_| std::env::var("LC_ALL"))
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_else(|_| "en_US.UTF-8".to_string());
+        let lc_all = std::env::var("LC_ALL").ok();
+        let lc_messages = std::env::var("LC_MESSAGES").ok();
+        let lang = std::env::var("LANG").ok();
+        let locale = resolve_posix_locale(
+            lc_all.as_deref(),
+            lc_messages.as_deref(),
+            lang.as_deref(),
+        );
         Self::for_locale(&locale)
     }
 
@@ -53,8 +70,15 @@ impl Catalog {
                 "config/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/{lang}.catkeys"
             )),
         ] {
-            if let Ok(text) = read_bounded_file_nofollow(&disk_path, MAX_CATKEYS_BYTES) {
-                cat.entries.extend(Self::parse_catkeys(&text).entries);
+            match read_bounded_file_nofollow(&disk_path, MAX_CATKEYS_BYTES) {
+                Ok(text) => cat.entries.extend(Self::parse_catkeys(&text).entries),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    eprintln!(
+                        "[RenkuMissionControl] warning: skipping unreadable catalog {}: {err}",
+                        disk_path.display()
+                    );
+                }
             }
         }
         cat
@@ -131,5 +155,19 @@ mod tests {
         assert_eq!(cat.locale, "en");
         let cat2 = Catalog::for_locale("fr_FR.UTF-8");
         assert_eq!(cat2.locale, "fr");
+        // Regression for MC-M6: POSIX LC_ALL > LC_MESSAGES > LANG, skipping empty vars
+        assert_eq!(
+            resolve_posix_locale(Some("de_DE.UTF-8"), Some("fr_FR.UTF-8"), Some("es_ES.UTF-8")),
+            "de_DE.UTF-8"
+        );
+        assert_eq!(
+            resolve_posix_locale(Some(""), Some("fr_FR.UTF-8"), Some("es_ES.UTF-8")),
+            "fr_FR.UTF-8"
+        );
+        assert_eq!(
+            resolve_posix_locale(Some(""), Some(""), Some("ja_JP.UTF-8")),
+            "ja_JP.UTF-8"
+        );
+        assert_eq!(resolve_posix_locale(Some(""), None, Some("")), "en_US.UTF-8");
     }
 }

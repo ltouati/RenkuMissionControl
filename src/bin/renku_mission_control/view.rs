@@ -709,6 +709,12 @@ impl MissionControlView {
         }
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
+        if let Some(slide) = self.slide.take()
+            && let Some(wp) = slide.outgoing_wallpaper
+            && !self.wallpapers_by_ws.values().any(|v| Arc::ptr_eq(v, &wp))
+        {
+            self.stale_images.push(wp);
+        }
         let old_total = self.grid.total();
         let new_total = next.total();
 
@@ -776,6 +782,12 @@ impl MissionControlView {
         }
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
+        if let Some(slide) = self.slide.take()
+            && let Some(wp) = slide.outgoing_wallpaper
+            && !self.wallpapers_by_ws.values().any(|v| Arc::ptr_eq(v, &wp))
+        {
+            self.stale_images.push(wp);
+        }
         let total = self.grid.total();
         for (src_ws, list) in self
             .windows_by_ws

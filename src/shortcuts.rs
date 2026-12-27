@@ -144,13 +144,21 @@ pub fn install_shortcuts() -> Result<Vec<String>, String> {
     let bindings = default_mission_control_shortcuts(&bin);
     let mut out = Vec::with_capacity(bindings.len());
     // Hold one serialized O_NOFOLLOW/0600 lock around the shortcuts_settings
-    // batch update, failing closed on symlink/IO errors (MC-H2).
+    // batch update, failing closed on symlink/IO errors (MC-H2) and unlocking
+    // explicitly on every exit path (MC-L10).
+    struct BatchLockGuard(std::fs::File);
+    impl Drop for BatchLockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
     let lock_path = home.join("config/cache/RenkuMissionControl/shortcuts.lock");
     let batch_lock = instance::open_lock_file(&lock_path)
         .map_err(|e| format!("failed to open shortcuts lock {}: {e}", lock_path.display()))?;
     batch_lock
         .lock()
         .map_err(|e| format!("failed to lock shortcuts file {}: {e}", lock_path.display()))?;
+    let _batch_lock_guard = BatchLockGuard(batch_lock);
 
     for b in bindings {
         let argv_refs: Vec<&str> = b.argv.iter().map(String::as_str).collect();

@@ -43,8 +43,8 @@ impl Default for DesktopMetrics {
     }
 }
 
-#[cfg(target_os = "haiku")]
-mod ffi {
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+mod abi {
     use std::ffi::c_char;
 
     #[repr(C)]
@@ -97,12 +97,20 @@ mod ffi {
 
     const _: () = {
         assert!(std::mem::size_of::<McDesktopMetrics>() == 28);
+        assert!(std::mem::align_of::<McDesktopMetrics>() == 4);
         assert!(std::mem::offset_of!(McDesktopMetrics, has_deskbar) == 24);
         assert!(std::mem::size_of::<McWindowInfo>() == 416);
+        assert!(std::mem::align_of::<McWindowInfo>() == 4);
         assert!(std::mem::offset_of!(McWindowInfo, frame_x) == 12);
         assert!(std::mem::offset_of!(McWindowInfo, title) == 30);
         assert!(std::mem::offset_of!(McWindowInfo, app_name) == 286);
     };
+}
+
+#[cfg(target_os = "haiku")]
+mod ffi {
+    pub use super::abi::{McDesktopMetrics, McWindowInfo};
+    use std::ffi::c_char;
 
     unsafe extern "C" {
         pub fn renku_mc_cli_app_begin() -> i32;
@@ -309,14 +317,17 @@ pub fn workspace_layout() -> (WorkspaceGrid, usize) {
 }
 
 pub fn activate_workspace(index: usize) -> bool {
+    let Ok(idx) = i32::try_from(index) else {
+        return false;
+    };
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: bounds checked in C++.
-        unsafe { ffi::renku_mc_activate_workspace(index as i32) == 0 }
+        // SAFETY: validated i32 workspace index bounds-checked in C++.
+        unsafe { ffi::renku_mc_activate_workspace(idx) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = index;
+        let _ = idx;
         false
     }
 }
@@ -359,14 +370,17 @@ impl Drop for CliAppGuard {
 /// Ensures `to_ws` matches `from_ws`'s display mode before activation without
 /// clobbering the user's persisted per-workspace resolution on disk (`make_default = false`).
 pub fn sync_workspace_mode(from_ws: usize, to_ws: usize) -> bool {
+    let (Ok(from_i), Ok(to_i)) = (i32::try_from(from_ws), i32::try_from(to_ws)) else {
+        return false;
+    };
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: bounds checked in C++.
-        unsafe { ffi::renku_mc_sync_workspace_mode(from_ws as i32, to_ws as i32, 0) == 0 }
+        // SAFETY: validated i32 workspace indices bounds-checked in C++.
+        unsafe { ffi::renku_mc_sync_workspace_mode(from_i, to_i, 0) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (from_ws, to_ws);
+        let _ = (from_i, to_i);
         false
     }
 }
@@ -389,7 +403,7 @@ pub fn set_deskbar_hidden(hidden: bool) -> bool {
 /// workspace slide (or elastic boundary bounce when at the edge of the grid),
 /// syncing target workspace display mode beforehand and hiding both old and
 /// new Deskbar for the duration of the slide.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "mirrors C ABI renku_mc_run_native_workspace_slide")]
 pub fn run_native_workspace_slide(
     dir_x: f32,
     dir_y: f32,
@@ -400,6 +414,20 @@ pub fn run_native_workspace_slide(
     reduce_motion: bool,
     force_overlay: bool,
 ) -> bool {
+    let safe_dx = if dir_x.is_finite() {
+        dir_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_dy = if dir_y.is_finite() {
+        dir_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_prog = preview_progress
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(-1.0);
     #[cfg(target_os = "haiku")]
     {
         let Ok(c_label) = std::ffi::CString::new(label_prefix) else {
@@ -410,18 +438,17 @@ pub fn run_native_workspace_slide(
             Some(false) => 0,
             None => 2, // auto-detect via ui_color inside single BApplication
         };
-        let prog = preview_progress.unwrap_or(-1.0);
-        // SAFETY: valid CString pointer and scalar parameters.
+        // SAFETY: valid CString pointer and sanitized finite scalar parameters.
         unsafe {
             ffi::renku_mc_run_native_workspace_slide(
                 -2,
                 -2,
-                dir_x,
-                dir_y,
+                safe_dx,
+                safe_dy,
                 0,
                 c_label.as_ptr(),
                 dark_mode,
-                prog,
+                safe_prog,
                 u8::from(keep_open),
                 u8::from(reduce_motion),
                 u8::from(force_overlay),
@@ -431,11 +458,11 @@ pub fn run_native_workspace_slide(
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = (
-            dir_x,
-            dir_y,
+            safe_dx,
+            safe_dy,
+            safe_prog,
             label_prefix,
             force_dark,
-            preview_progress,
             keep_open,
             reduce_motion,
             force_overlay,
@@ -678,48 +705,60 @@ pub fn load_team_icon_bgra(team: i32, dim: u32) -> Option<Vec<u8>> {
 }
 
 pub fn focus_window(token: i32, workspace: usize) -> bool {
+    let Ok(ws) = i32::try_from(workspace) else {
+        return false;
+    };
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: validated token and workspace index.
-        unsafe { ffi::renku_mc_focus_window(token, workspace as i32) == 0 }
+        // SAFETY: validated token and i32 workspace index.
+        unsafe { ffi::renku_mc_focus_window(token, ws) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (token, workspace);
+        let _ = (token, ws);
         false
     }
 }
 
 pub fn move_window_to_workspace(token: i32, workspace: usize) -> bool {
+    let Ok(ws) = i32::try_from(workspace) else {
+        return false;
+    };
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: validated token and workspace index.
-        unsafe { ffi::renku_mc_move_window_to_workspace(token, workspace as i32) == 0 }
+        // SAFETY: validated token and i32 workspace index.
+        unsafe { ffi::renku_mc_move_window_to_workspace(token, ws) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (token, workspace);
+        let _ = (token, ws);
         false
     }
 }
 
 pub fn snap_active_window(outer: Rect) -> Result<(), i32> {
+    if !outer.x.is_finite()
+        || !outer.y.is_finite()
+        || !outer.w.is_finite()
+        || !outer.h.is_finite()
+        || outer.w <= 0.0
+        || outer.h <= 0.0
+    {
+        return Err(-1);
+    }
+    let left = outer.x.clamp(-32_768.0, 32_768.0);
+    let top = outer.y.clamp(-32_768.0, 32_768.0);
+    let right = (outer.x + outer.w - 1.0).clamp(left, 32_768.0);
+    let bottom = (outer.y + outer.h - 1.0).clamp(top, 32_768.0);
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: finite rectangle passed by value.
-        let rc = unsafe {
-            ffi::renku_mc_snap_active_window(
-                outer.x,
-                outer.y,
-                outer.right() - 1.0,
-                outer.bottom() - 1.0,
-            )
-        };
+        // SAFETY: validated finite rectangle passed by value.
+        let rc = unsafe { ffi::renku_mc_snap_active_window(left, top, right, bottom) };
         if rc == 0 { Ok(()) } else { Err(rc) }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = outer;
+        let _ = (left, top, right, bottom);
         Err(-1)
     }
 }
@@ -733,6 +772,12 @@ pub fn install_global_shortcut(
     required_mods: u32,
     forbidden_mods: u32,
 ) -> bool {
+    let Ok(argc) = i32::try_from(argv.len()) else {
+        return false;
+    };
+    if argc <= 0 {
+        return false;
+    }
     #[cfg(target_os = "haiku")]
     {
         use std::ffi::{CString, c_char};
@@ -753,13 +798,13 @@ pub fn install_global_shortcut(
             c_args.push(ca);
         }
         let ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        // SAFETY: all CStrings live until after the FFI call completes.
+        // SAFETY: all CStrings live until after the FFI call completes; `argc == ptrs.len()`.
         unsafe {
             ffi::renku_mc_install_global_shortcut(
                 c_path.as_ptr(),
                 c_disp.as_ptr(),
                 ptrs.as_ptr(),
-                ptrs.len() as i32,
+                argc,
                 c_match.as_ptr(),
                 key_code,
                 required_mods,
@@ -772,7 +817,7 @@ pub fn install_global_shortcut(
         let _ = (
             settings_path,
             command_display,
-            argv,
+            argc,
             match_substr,
             key_code,
             required_mods,
