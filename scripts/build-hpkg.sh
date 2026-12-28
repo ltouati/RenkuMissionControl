@@ -76,7 +76,7 @@ if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
   fi
   rm -f "$RSRC_TMP"
 else
-  python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuMissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/apps/RenkuMissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
 fi
 python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuMissionControl" \
   "application/x-vnd.RenkuOS-MissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
@@ -92,6 +92,13 @@ sed "s/@VERSION@/$VERSION/g" "$ROOT_DIR/packaging/PackageInfo.in" > "$STAGE_DIR/
 HPKG_PATH="$OUT_DIR/renku_mission_control-${VERSION}-1-x86_64.hpkg"
 rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
+PKG_ATTRS="$("$PACKAGE_TOOL" list -a "$HPKG_PATH")"
+for req_attr in "<BEOS:ICON" "<BEOS:APP_SIG" "<BEOS:TYPE"; do
+  if ! grep -Fq "$req_attr" <<<"$PKG_ATTRS"; then
+    echo "Error: $HPKG_PATH is missing required BFS attribute '$req_attr'!" >&2
+    exit 1
+  fi
+done
 
 echo "[OK] Built package: $HPKG_PATH"
 "$PACKAGE_TOOL" list "$HPKG_PATH"
