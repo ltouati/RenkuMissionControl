@@ -72,11 +72,25 @@ pub struct Palette {
     pub card_fallback_border: u32,
     pub hint_bg: u32,
     pub hint_text: u32,
+    pub plain_font_size: f32,
     pub is_dark: bool,
 }
 
 impl Palette {
+    pub fn font_scale(&self) -> f32 {
+        (self.plain_font_size / 12.0).max(1.0)
+    }
+
+    pub fn scaled_font(&self, base_px: f32) -> f32 {
+        (base_px * self.font_scale()).round()
+    }
+
     pub fn from_theme(theme: &HaikuTheme, force_dark: Option<bool>) -> Self {
+        let plain_font_size = if theme.plain_font_size.is_finite() {
+            theme.plain_font_size.clamp(10.0, 24.0)
+        } else {
+            12.0
+        };
         let is_dark = force_dark.unwrap_or_else(|| {
             let p = theme.panel_bg;
             let lum = 0.2126 * ((p >> 16) & 0xFF) as f32
@@ -103,6 +117,7 @@ impl Palette {
                 card_fallback_border: 0x4E4E4E,
                 hint_bg: 0x1E1E1E,
                 hint_text: 0xD8D8D8,
+                plain_font_size,
                 is_dark: true,
             }
         } else {
@@ -124,6 +139,7 @@ impl Palette {
                 card_fallback_border: 0x9A9A9A,
                 hint_bg: 0x222222,
                 hint_text: 0xF4F4F4,
+                plain_font_size,
                 is_dark: false,
             }
         }

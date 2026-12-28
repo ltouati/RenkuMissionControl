@@ -149,7 +149,7 @@ impl MissionControlView {
                         } else {
                             rgb_alpha(0x0B1420, 0.68)
                         }))
-                        .text_size(px(10.0))
+                        .text_size(px(self.palette.scaled_font(10.0)))
                         .text_color(rgb(if tile.is_active { 0x111111 } else { 0xFFFFFF }))
                         .child(SharedString::from(format!("{}", ws_idx + 1))),
                 );
@@ -246,7 +246,7 @@ impl MissionControlView {
                 let label = self.catalog.workspace_label(ws_idx + 1);
                 slot_body = slot_body.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(self.palette.scaled_font(11.5)))
                         .text_color(rgb(text_col))
                         .whitespace_nowrap()
                         .child(SharedString::from(label)),
@@ -500,7 +500,7 @@ impl MissionControlView {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(p.scaled_font(11.5)))
                         .text_color(rgb(p.strip_subtext))
                         .whitespace_nowrap()
                         .child(SharedString::from(label)),
@@ -518,7 +518,7 @@ impl MissionControlView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(12.0))
+                                .text_size(px(p.scaled_font(12.0)))
                                 .text_color(rgb(p.strip_text))
                                 .child(SharedString::from(format!("{value}"))),
                         )
@@ -734,7 +734,7 @@ impl MissionControlView {
                             .bg(rgb(p.pill_bg))
                             .border_1()
                             .border_color(rgb(p.pill_border))
-                            .text_size(px(11.0))
+                            .text_size(px(p.scaled_font(11.0)))
                             .text_color(rgb(p.pill_text))
                             .child(SharedString::from(self.catalog.tr("Minimized").to_string())),
                     );
@@ -775,7 +775,7 @@ impl MissionControlView {
                 div()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(px(p.scaled_font(12.0)))
                     .text_color(rgb(p.pill_text))
                     .child(SharedString::from(title)),
             );
@@ -914,7 +914,7 @@ impl MissionControlView {
                     )
                     .child(
                         div()
-                            .text_size(px(15.0))
+                            .text_size(px(p.scaled_font(15.0)))
                             .text_color(rgb(p.pill_text))
                             .child(SharedString::from(
                                 self.catalog.tr("No open windows").to_string(),
@@ -922,7 +922,7 @@ impl MissionControlView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(p.scaled_font(12.0)))
                             .text_color(rgb(p.pill_subtext))
                             .child(SharedString::from(
                                 self.catalog
@@ -961,7 +961,7 @@ impl MissionControlView {
                 .items_center()
                 .justify_center()
                 .px(px(8.0))
-                .text_size(px(11.5))
+                .text_size(px(self.palette.scaled_font(11.5)))
                 .text_color(rgb(self.palette.pill_text))
                 .child(SharedString::from(title))
                 .into_any_element()
@@ -1194,7 +1194,7 @@ impl Render for MissionControlView {
                         .py(px(4.0))
                         .rounded(px(4.0))
                         .bg(rgba(rgb_alpha(p.hint_bg, 0.72)))
-                        .text_size(px(11.5))
+                        .text_size(px(p.scaled_font(11.5)))
                         .text_color(rgb(p.hint_text))
                         .child(SharedString::from(hint_text.to_string())),
                 ),
