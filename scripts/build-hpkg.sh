@@ -76,8 +76,10 @@ if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
   fi
   rm -f "$RSRC_TMP"
 else
-  echo "[INFO] Host rc/xres tools unavailable; packaging ELF binary without host-compiled .rsrc"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuMissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
 fi
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuMissionControl" \
+  "application/x-vnd.RenkuOS-MissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
 
 ln -sf "../apps/RenkuMissionControl" "$STAGE_DIR/bin/renku-mission-control"
 ln -sf "../../../../apps/RenkuMissionControl" "$STAGE_DIR/data/deskbar/menu/Applications/Mission Control"
