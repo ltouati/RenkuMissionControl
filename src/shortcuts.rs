@@ -53,7 +53,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "F3",
             command_display: format!("{bin_path} --toggle-f3"),
             argv: vec![bin_path.to_string()],
-            match_substr: "RenkuMissionControl --toggle-f3".to_string(),
+            match_substr: "MissionControl --toggle-f3".to_string(),
             key_code: HAIKU_KEY_F3,
             required_mods: 0,
             forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_CONTROL | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
@@ -62,7 +62,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "Ctrl+Up",
             command_display: format!("{bin_path} --toggle-ctrl-up"),
             argv: vec![bin_path.to_string()],
-            match_substr: "RenkuMissionControl --toggle-ctrl-up".to_string(),
+            match_substr: "MissionControl --toggle-ctrl-up".to_string(),
             key_code: HAIKU_KEY_UP,
             required_mods: HAIKU_MOD_CONTROL,
             forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
@@ -75,7 +75,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
                 "--switch-workspace".to_string(),
                 "left".to_string(),
             ],
-            match_substr: "RenkuMissionControl --switch-workspace left".to_string(),
+            match_substr: "MissionControl --switch-workspace left".to_string(),
             key_code: HAIKU_KEY_LEFT,
             required_mods: HAIKU_MOD_CONTROL,
             forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
@@ -88,7 +88,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
                 "--switch-workspace".to_string(),
                 "right".to_string(),
             ],
-            match_substr: "RenkuMissionControl --switch-workspace right".to_string(),
+            match_substr: "MissionControl --switch-workspace right".to_string(),
             key_code: HAIKU_KEY_RIGHT,
             required_mods: HAIKU_MOD_CONTROL,
             forbidden_mods: HAIKU_MOD_SHIFT | HAIKU_MOD_COMMAND | HAIKU_MOD_OPTION,
@@ -97,7 +97,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "Ctrl+Alt+Left",
             command_display: format!("{bin_path} --snap left"),
             argv: vec![bin_path.to_string(), "--snap".to_string(), "left".to_string()],
-            match_substr: "RenkuMissionControl --snap left".to_string(),
+            match_substr: "MissionControl --snap left".to_string(),
             key_code: HAIKU_KEY_LEFT,
             required_mods: snap_req,
             forbidden_mods: snap_forb,
@@ -106,7 +106,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "Ctrl+Alt+Right",
             command_display: format!("{bin_path} --snap right"),
             argv: vec![bin_path.to_string(), "--snap".to_string(), "right".to_string()],
-            match_substr: "RenkuMissionControl --snap right".to_string(),
+            match_substr: "MissionControl --snap right".to_string(),
             key_code: HAIKU_KEY_RIGHT,
             required_mods: snap_req,
             forbidden_mods: snap_forb,
@@ -115,7 +115,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "Ctrl+Alt+Up",
             command_display: format!("{bin_path} --snap maximize"),
             argv: vec![bin_path.to_string(), "--snap".to_string(), "maximize".to_string()],
-            match_substr: "RenkuMissionControl --snap maximize".to_string(),
+            match_substr: "MissionControl --snap maximize".to_string(),
             key_code: HAIKU_KEY_UP,
             required_mods: snap_req,
             forbidden_mods: snap_forb,
@@ -124,7 +124,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
             display_keys: "Ctrl+Alt+Down",
             command_display: format!("{bin_path} --snap center"),
             argv: vec![bin_path.to_string(), "--snap".to_string(), "center".to_string()],
-            match_substr: "RenkuMissionControl --snap center".to_string(),
+            match_substr: "MissionControl --snap center".to_string(),
             key_code: HAIKU_KEY_DOWN,
             required_mods: snap_req,
             forbidden_mods: snap_forb,
@@ -134,11 +134,11 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
 
 pub fn install_shortcuts() -> Result<Vec<String>, String> {
     let home = renku_kit::user_home_dir("/boot/home");
-    let user_bin = home.join("config/apps/RenkuMissionControl");
+    let user_bin = home.join("config/apps/MissionControl");
     let shortcuts_path = home.join("config/settings/shortcuts_settings");
     let shortcuts_path_str = shortcuts_path.to_string_lossy().into_owned();
     let bin = resolve_binary(
-        "/boot/system/apps/RenkuMissionControl",
+        "/boot/system/apps/MissionControl",
         &user_bin.to_string_lossy(),
     );
     let bindings = default_mission_control_shortcuts(&bin);
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn defines_f3_ctrl_up_workspace_switch_and_four_snap_shortcuts_with_disjoint_modifiers() {
-        let bindings = default_mission_control_shortcuts("/boot/system/apps/RenkuMissionControl");
+        let bindings = default_mission_control_shortcuts("/boot/system/apps/MissionControl");
         assert_eq!(bindings.len(), 8);
         for b in &bindings {
             assert_eq!(b.required_mods & b.forbidden_mods, 0, "overlap on {}", b.display_keys);
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(bindings[2].required_mods, HAIKU_MOD_CONTROL);
         assert_eq!(
             bindings[2].argv,
-            vec!["/boot/system/apps/RenkuMissionControl", "--switch-workspace", "left"]
+            vec!["/boot/system/apps/MissionControl", "--switch-workspace", "left"]
         );
 
         assert_eq!(bindings[3].display_keys, "Ctrl+Right");
@@ -222,13 +222,13 @@ mod tests {
         assert_eq!(bindings[3].required_mods, HAIKU_MOD_CONTROL);
         assert_eq!(
             bindings[3].argv,
-            vec!["/boot/system/apps/RenkuMissionControl", "--switch-workspace", "right"]
+            vec!["/boot/system/apps/MissionControl", "--switch-workspace", "right"]
         );
 
         assert_eq!(bindings[4].display_keys, "Ctrl+Alt+Left");
         assert_eq!(
             bindings[4].argv,
-            vec!["/boot/system/apps/RenkuMissionControl", "--snap", "left"]
+            vec!["/boot/system/apps/MissionControl", "--snap", "left"]
         );
     }
 }

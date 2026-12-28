@@ -977,6 +977,7 @@ pub fn is_team_mission_control(team: i32) -> bool {
             .map(|c| {
                 let name = c.trim();
                 name.eq_ignore_ascii_case("renku-mission-control")
+                    || name.eq_ignore_ascii_case("MissionControl")
                     || name.eq_ignore_ascii_case("RenkuMissionControl")
             })
             .unwrap_or(false)

@@ -60,29 +60,29 @@ mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl"
 mkdir -p "$OUT_DIR"
 
-cp "$MC_BIN" "$STAGE_DIR/apps/RenkuMissionControl"
-chmod 0755 "$STAGE_DIR/apps/RenkuMissionControl"
+cp "$MC_BIN" "$STAGE_DIR/apps/MissionControl"
+chmod 0755 "$STAGE_DIR/apps/MissionControl"
 
 # Embed native Haiku HVIF icon, app_signature, app_flags & BFS attributes
 if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
-  RSRC_TMP="$STAGE_DIR/RenkuMissionControl.rsrc"
+  RSRC_TMP="$STAGE_DIR/MissionControl.rsrc"
   "$RC_TOOL" -o "$RSRC_TMP" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
-  "$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+  "$XRES_TOOL" -o "$STAGE_DIR/apps/MissionControl" "$RSRC_TMP"
   if [[ -x "$RESATTR_TOOL" ]]; then
-    "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuMissionControl" "$RSRC_TMP"
+    "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/MissionControl" "$RSRC_TMP"
   fi
   if [[ -x "$SETTYPE_TOOL" ]]; then
-    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/RenkuMissionControl"
+    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$STAGE_DIR/apps/MissionControl"
   fi
   rm -f "$RSRC_TMP"
 else
-  python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/apps/RenkuMissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --require-bfs-attrs "$STAGE_DIR/apps/MissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
 fi
-python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuMissionControl" \
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/MissionControl" \
   "application/x-vnd.RenkuOS-MissionControl" "$ROOT_DIR/packaging/RenkuMissionControl.rdef"
 
-ln -sf "../apps/RenkuMissionControl" "$STAGE_DIR/bin/renku-mission-control"
-ln -sf "../../../../apps/RenkuMissionControl" "$STAGE_DIR/data/deskbar/menu/Applications/Mission Control"
+ln -sf "../apps/MissionControl" "$STAGE_DIR/bin/renku-mission-control"
+ln -sf "../../../../apps/MissionControl" "$STAGE_DIR/data/deskbar/menu/Applications/Mission Control"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/locale/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-MissionControl/"
