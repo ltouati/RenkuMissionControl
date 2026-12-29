@@ -28,7 +28,8 @@ use renku_mission_control::i18n::Catalog;
 use renku_mission_control::live_refresh::{LiveRefreshSchedule, LiveRefreshWorker, sampled_bgra_hash};
 use renku_mission_control::workspaces::{
     StripDropTarget, SwitchDirection, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
-    hit_test_strip_drop, slide_vector_for_transition, step_workspace,
+    hit_test_strip_drop, shift_workspace_mask_after_removal, slide_vector_for_transition,
+    step_workspace,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -798,6 +799,10 @@ impl MissionControlView {
             self.stale_images.push(wp);
         }
         let total = self.grid.total();
+        // Compute exact shifted workspace bitmasks once per affected token
+        // (preserving bits < ws and shifting bits > ws down by 1) so sticky
+        // windows spanning both sides of `ws` keep all surviving workspaces.
+        let mut shifted_masks: HashMap<i32, u32> = HashMap::new();
         for (src_ws, list) in self
             .windows_by_ws
             .iter()
@@ -806,10 +811,36 @@ impl MissionControlView {
             .skip(ws + 1)
         {
             for win in list {
-                bridge::move_window_to_workspace(win.token, src_ws - 1);
+                if shifted_masks.contains_key(&win.token) {
+                    continue;
+                }
+                let old_mask = self
+                    .visuals
+                    .get(&win.token)
+                    .map(|v| v.info.workspaces)
+                    .filter(|&m| m != 0)
+                    .unwrap_or(win.workspaces);
+                let mut new_mask = shift_workspace_mask_after_removal(old_mask, ws);
+                if new_mask == 0 {
+                    new_mask = 1u32 << ((src_ws - 1) as u32);
+                }
+                bridge::set_window_workspaces(win.token, new_mask);
+                shifted_masks.insert(win.token, new_mask);
             }
         }
         self.windows_by_ws.remove(ws);
+        for (&token, &new_mask) in &shifted_masks {
+            if let Some(vis) = self.visuals.get_mut(&token) {
+                vis.info.workspaces = new_mask;
+            }
+        }
+        for list in &mut self.windows_by_ws {
+            for win in list {
+                if let Some(&new_mask) = shifted_masks.get(&win.token) {
+                    win.workspaces = new_mask;
+                }
+            }
+        }
         // Remap cached wallpapers & background colors after workspace index shift
         let mut stale_wp = Vec::new();
         self.wallpapers_by_ws = std::mem::take(&mut self.wallpapers_by_ws)
@@ -881,9 +912,8 @@ impl MissionControlView {
 
     pub fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control
-            && !event.keystroke.modifiers.alt
-            && !event.keystroke.modifiers.platform;
+        let mods = event.keystroke.modifiers;
+        let ctrl = mods.control && !mods.alt && !mods.platform;
         if ctrl {
             match key {
                 "left" => {
@@ -895,7 +925,11 @@ impl MissionControlView {
                     return;
                 }
                 "up" => {
-                    self.begin_exit(None, window, cx);
+                    if self.grid.rows > 1 && self.active_workspace / self.grid.columns > 0 {
+                        self.step_workspace_dir(SwitchDirection::Up, window, cx);
+                    } else {
+                        self.begin_exit(None, window, cx);
+                    }
                     return;
                 }
                 "down" => {
@@ -946,7 +980,10 @@ impl MissionControlView {
                 cx.notify();
             }
             k if k.len() == 1 => {
-                if let Some(d) = k.chars().next().and_then(|c| c.to_digit(10))
+                if !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && let Some(d) = k.chars().next().and_then(|c| c.to_digit(10))
                     && d >= 1
                 {
                     let ws = (d - 1) as usize;
@@ -1013,6 +1050,701 @@ impl MissionControlView {
             // Simple click on window card -> focus window with smooth exit morph!
             self.begin_exit(Some(drag.token), window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext, Application, Bounds, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+        PlatformInput, Point, ScrollSource, TouchPhase, WindowBounds, WindowOptions, point, px, size,
+    };
+    use gpui_renku::RenkuPlatform;
+
+    fn dummy_render_image() -> Arc<RenderImage> {
+        bgra_to_render_image(2, 2, vec![0x88; 16]).expect("2x2 BGRA image must be valid")
+    }
+
+    fn make_window(
+        token: i32,
+        workspaces: u32,
+        frame: Rect,
+        is_active: bool,
+        title: &str,
+    ) -> NativeWindowInfo {
+        NativeWindowInfo {
+            token,
+            team: token * 10,
+            workspaces,
+            frame,
+            is_minimized: false,
+            is_active,
+            title: title.to_string(),
+            app_name: format!("App{token}"),
+        }
+    }
+
+    fn make_snapshot(
+        grid: WorkspaceGrid,
+        active_workspace: usize,
+        windows_by_ws: Vec<Vec<NativeWindowInfo>>,
+    ) -> InitialSnapshot {
+        let mut visuals = HashMap::new();
+        for list in &windows_by_ws {
+            for win in list {
+                visuals.entry(win.token).or_insert_with(|| WindowVisual {
+                    info: win.clone(),
+                    preview: Some(dummy_render_image()),
+                    preview_w: win.frame.w.max(240.0),
+                    preview_h: win.frame.h.max(160.0),
+                    preview_hash: win.token as u64,
+                    icon: None,
+                });
+            }
+        }
+        InitialSnapshot {
+            metrics: DesktopMetrics {
+                screen: Rect::new(0.0, 0.0, 1280.0, 800.0),
+                deskbar: Some(Rect::new(0.0, 768.0, 1280.0, 32.0)),
+                desktop_bg_rgb: 0x336698,
+            },
+            grid,
+            active_workspace,
+            windows_by_ws,
+            visuals,
+            wallpaper: Some(dummy_render_image()),
+            deskbar: None,
+        }
+    }
+
+    fn key_down(key: &str, modifiers: Modifiers) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: Modifiers::default(),
+        })
+    }
+
+    fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn scroll_horizontal(x: f32, y: f32, delta_x_lines: f32) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: Point::new(px(x), px(y)),
+            delta: ScrollDelta::Lines(Point::new(delta_x_lines, 0.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        })
+    }
+
+    fn settle_open(view: &mut MissionControlView) {
+        view.timeline = MissionTimeline::new_immediate(view.strip_layout.strip_rect.h, false);
+        for _ in 0..20 {
+            view.pose = view.timeline.advance(0.032);
+        }
+        view.slide = None;
+        assert_eq!(view.timeline.phase(), TimelinePhase::Open);
+    }
+
+    fn cache_all_wallpapers(view: &mut MissionControlView) {
+        let wp = dummy_render_image();
+        for ws in 0..view.grid.total() {
+            view.wallpapers_by_ws.entry(ws).or_insert_with(|| Arc::clone(&wp));
+        }
+    }
+
+    fn run_headless_view_test(
+        snapshot: InitialSnapshot,
+        body: impl FnOnce(gpui::WindowHandle<MissionControlView>, gpui::AnyWindowHandle, &mut gpui::AsyncApp)
+            + 'static,
+    ) {
+        let platform = RenkuPlatform::new_headless_software(2);
+        let platform_for_view = platform.clone();
+        let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let screen = snapshot.metrics.screen;
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::dark();
+                    let catalog = Catalog::for_locale("en");
+                    let cfg = MissionControlConfig {
+                        platform: platform_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: false,
+                        initial_workspace: None,
+                    };
+                    cx.new(|cx| {
+                        let mut view =
+                            MissionControlView::new(snapshot, theme, catalog, cfg, window, cx);
+                        cache_all_wallpapers(&mut view);
+                        settle_open(&mut view);
+                        view
+                    })
+                },
+            );
+
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.expect("headless MissionControl window must open");
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                body(handle, any_win, cx);
+                let _ = handle.update(cx, |view, _, _| view.shutdown_native_resources());
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+
+        assert!(passed.get(), "headless GPUI test closure did not complete");
+    }
+
+    #[test]
+    fn expose_keyboard_navigation_digit_modifiers_and_multirow_ctrl_up() {
+        let w1 = make_window(101, 1 << 0, Rect::new(80.0, 140.0, 480.0, 260.0), true, "Terminal");
+        let w2 = make_window(102, 1 << 0, Rect::new(640.0, 140.0, 480.0, 260.0), false, "StyledEdit");
+        let w3 = make_window(103, 1 << 0, Rect::new(80.0, 440.0, 480.0, 260.0), false, "Mail");
+        let w4 = make_window(104, 1 << 0, Rect::new(640.0, 440.0, 480.0, 260.0), false, "Tracker");
+        let w5 = make_window(201, 1 << 2, Rect::new(200.0, 180.0, 520.0, 360.0), true, "WebPositive");
+        let snapshot = make_snapshot(
+            WorkspaceGrid::new(2, 2),
+            0,
+            vec![vec![w1, w2, w3, w4], vec![], vec![w5], vec![]],
+        );
+
+        run_headless_view_test(snapshot, |handle, any_win, cx| {
+            let draw = |cx: &mut gpui::AsyncApp| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    window.dispatch_event(ev, cx);
+                });
+            };
+            let reset_open = |cx: &mut gpui::AsyncApp| {
+                let _ = handle.update(cx, |view, _, _| settle_open(view));
+            };
+
+            draw(cx);
+
+            // 1. Arrow / Tab / Shift+Tab slot navigation + Enter / Space focus exit
+            let initial_sel = handle.update(cx, |view, _, _| view.selected_idx).unwrap();
+            assert_eq!(initial_sel, Some(0));
+
+            dispatch(cx, key_down("right", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(1));
+
+            dispatch(cx, key_down("left", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(0));
+
+            dispatch(cx, key_down("down", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(2));
+
+            dispatch(cx, key_down("up", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(0));
+
+            dispatch(cx, key_down("tab", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(1));
+
+            dispatch(
+                cx,
+                key_down(
+                    "tab",
+                    Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
+                    },
+                ),
+            );
+            assert_eq!(handle.update(cx, |v, _, _| v.selected_idx).unwrap(), Some(0));
+
+            let expected_tok0 = handle.update(cx, |v, _, _| v.slots[0].token).unwrap();
+            dispatch(cx, key_down("enter", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting {
+                    focus_token: Some(expected_tok0)
+                }
+            );
+            reset_open(cx);
+
+            dispatch(cx, key_down("tab", Modifiers::default()));
+            let expected_tok1 = handle.update(cx, |v, _, _| v.slots[1].token).unwrap();
+            dispatch(cx, key_down("space", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting {
+                    focus_token: Some(expected_tok1)
+                }
+            );
+            reset_open(cx);
+
+            // 2. Modified digit keys (Ctrl+2, Alt+2, Platform+2) must NOT switch workspace
+            for mods in [
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                },
+            ] {
+                dispatch(cx, key_down("2", mods));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.active_workspace).unwrap(),
+                    0,
+                    "modified digit shortcut must be ignored (mods={mods:?})"
+                );
+            }
+
+            // Bare digit '2' jumps directly to workspace index 1
+            dispatch(cx, key_down("2", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 1);
+            // Modified digit 'Ctrl+1' and 'Alt+1' must NOT jump back to workspace 0
+            for mods in [
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            ] {
+                dispatch(cx, key_down("1", mods));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.active_workspace).unwrap(),
+                    1,
+                    "modified digit '1' must be ignored (mods={mods:?})"
+                );
+            }
+            // Bare digit '1' returns to workspace index 0
+            dispatch(cx, key_down("1", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 0);
+
+            // 3. Ctrl+Left/Right/Down/Up on 2x2 grid
+            let ctrl = Modifiers {
+                control: true,
+                ..Modifiers::default()
+            };
+            dispatch(cx, key_down("right", ctrl));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 1);
+            dispatch(cx, key_down("left", ctrl));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 0);
+
+            // Ctrl+Down moves from Row 0 (ws 0) -> Row 1 (ws 2)
+            dispatch(cx, key_down("down", ctrl));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 2);
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Open
+            );
+
+            // Esc and F3 exit unconditionally even from Row 1!
+            dispatch(cx, key_down("escape", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting { focus_token: None }
+            );
+            reset_open(cx);
+
+            dispatch(cx, key_down("f3", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting { focus_token: None }
+            );
+            reset_open(cx);
+
+            // Ctrl+Up on Row 1 (ws 2) MUST move UP to Row 0 (ws 0), NOT exit!
+            dispatch(cx, key_down("up", ctrl));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 0);
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Open
+            );
+
+            // Ctrl+Up on Row 0 (ws 0) MUST cleanly exit Exposé with None
+            dispatch(cx, key_down("up", ctrl));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting { focus_token: None }
+            );
+            reset_open(cx);
+
+            // Ctrl+Up on a single-row grid (rows == 1) also exits unconditionally
+            let _ = handle.update(cx, |v, _, cx| {
+                v.resize_grid(3, 1, cx);
+                cache_all_wallpapers(v);
+            });
+            dispatch(cx, key_down("3", Modifiers::default()));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 2);
+            dispatch(cx, key_down("up", ctrl));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting { focus_token: None }
+            );
+        });
+    }
+
+    #[test]
+    fn expose_mouse_click_drag_drop_backdrop_and_scroll_swipe() {
+        let w1 = make_window(11, 1 << 0, Rect::new(100.0, 160.0, 500.0, 340.0), true, "Terminal");
+        let w2 = make_window(12, 1 << 0, Rect::new(660.0, 160.0, 500.0, 340.0), false, "Mail");
+        let snapshot = make_snapshot(
+            WorkspaceGrid::new(2, 1),
+            0,
+            vec![vec![w1, w2], vec![]],
+        );
+
+        run_headless_view_test(snapshot, |handle, any_win, cx| {
+            let draw = |cx: &mut gpui::AsyncApp| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    window.dispatch_event(ev, cx);
+                });
+            };
+
+            draw(cx);
+
+            // 1. Click card (<8px move) -> focus exit with Some(token)
+            let (slot0_rect, slot0_tok) = handle
+                .update(cx, |v, _, _| (v.slots[0].slot_rect, v.slots[0].token))
+                .unwrap();
+            dispatch(cx, mouse_down(MouseButton::Left, slot0_rect.cx(), slot0_rect.cy()));
+            dispatch(
+                cx,
+                mouse_move(Some(MouseButton::Left), slot0_rect.cx() + 3.0, slot0_rect.cy() + 2.0),
+            );
+            dispatch(
+                cx,
+                mouse_up(MouseButton::Left, slot0_rect.cx() + 3.0, slot0_rect.cy() + 2.0),
+            );
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting {
+                    focus_token: Some(slot0_tok)
+                }
+            );
+            let _ = handle.update(cx, |v, _, _| settle_open(v));
+            draw(cx);
+
+            // 2. Drag card (>=8px) over workspace 1 tile -> moves window & updates bitmasks
+            let (card_rect, card_tok, ws1_rect) = handle
+                .update(cx, |v, _, _| {
+                    (
+                        v.slots[0].slot_rect,
+                        v.slots[0].token,
+                        v.strip_layout.tiles[1].rect,
+                    )
+                })
+                .unwrap();
+            dispatch(cx, mouse_down(MouseButton::Left, card_rect.cx(), card_rect.cy()));
+            dispatch(cx, mouse_move(Some(MouseButton::Left), ws1_rect.cx(), ws1_rect.cy()));
+            assert_eq!(
+                handle
+                    .update(cx, |v, _, _| v.drag.as_ref().map(|d| (d.active, d.drop_target)))
+                    .unwrap(),
+                Some((true, Some(StripDropTarget::Workspace(1))))
+            );
+            dispatch(cx, mouse_up(MouseButton::Left, ws1_rect.cx(), ws1_rect.cy()));
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(v.windows_by_ws[0].iter().all(|w| w.token != card_tok));
+                let moved = v.windows_by_ws[1]
+                    .iter()
+                    .find(|w| w.token == card_tok)
+                    .expect("dragged window must appear in workspace 1");
+                assert_eq!(moved.workspaces, 1 << 1);
+                assert_eq!(v.visuals[&card_tok].info.workspaces, 1 << 1);
+                // Snap reflow animation instantly so the remaining card settles at its new slot
+                v.reduce_motion = true;
+            });
+            draw(cx);
+            let _ = handle.update(cx, |v, _, _| v.reduce_motion = false);
+
+            // 3. Drag remaining card over '+' add button -> add_column + move to new workspace 2
+            let (card2_rect, card2_tok, add_rect) = handle
+                .update(cx, |v, _, _| {
+                    (
+                        v.slots[0].slot_rect,
+                        v.slots[0].token,
+                        v.strip_layout.add_button_rect.expect("add button visible"),
+                    )
+                })
+                .unwrap();
+            dispatch(cx, mouse_down(MouseButton::Left, card2_rect.cx(), card2_rect.cy()));
+            dispatch(cx, mouse_move(Some(MouseButton::Left), add_rect.cx(), add_rect.cy()));
+            assert_eq!(
+                handle
+                    .update(cx, |v, _, _| v.drag.as_ref().map(|d| (d.active, d.drop_target)))
+                    .unwrap(),
+                Some((true, Some(StripDropTarget::CreateWorkspace)))
+            );
+            dispatch(cx, mouse_up(MouseButton::Left, add_rect.cx(), add_rect.cy()));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.grid, WorkspaceGrid::new(3, 1));
+                assert!(v.windows_by_ws[0].is_empty());
+                let moved = v.windows_by_ws[2]
+                    .iter()
+                    .find(|w| w.token == card2_tok)
+                    .expect("dragged window must appear in newly created workspace 2");
+                assert_eq!(moved.workspaces, 1 << 2);
+                assert_eq!(v.visuals[&card2_tok].info.workspaces, 1 << 2);
+                cache_all_wallpapers(v);
+            });
+            draw(cx);
+
+            // 4. Clicking workspace tile switches workspace directly
+            let ws2_rect = handle
+                .update(cx, |v, _, _| v.strip_layout.tiles[2].rect)
+                .unwrap();
+            dispatch(cx, mouse_down(MouseButton::Left, ws2_rect.cx(), ws2_rect.cy()));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 2);
+            let _ = handle.update(cx, |v, _, _| v.slide = None);
+            draw(cx);
+
+            // 5. Horizontal scroll-swipe switches workspace (positive dx -> Left, negative dx -> Right)
+            dispatch(cx, scroll_horizontal(640.0, 400.0, 2.0));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 1);
+            let _ = handle.update(cx, |v, _, _| {
+                v.last_swipe_at = Instant::now() - Duration::from_secs(1);
+                v.slide = None;
+            });
+            dispatch(cx, scroll_horizontal(640.0, 400.0, -2.0));
+            assert_eq!(handle.update(cx, |v, _, _| v.active_workspace).unwrap(), 2);
+            let _ = handle.update(cx, |v, _, _| v.slide = None);
+            draw(cx);
+
+            // 6. Clicking empty desktop backdrop dismisses Exposé with None
+            dispatch(cx, mouse_down(MouseButton::Left, 24.0, 760.0));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                TimelinePhase::Exiting { focus_token: None }
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_strip_grid_stepper_and_remove_empty_workspace_bitmasks() {
+        // Workspace 0: single window (10) + sticky window (20, on ws 0 & ws 2 & ws 3)
+        // Workspace 1: empty (target for mc-ws-close removal!)
+        // Workspace 2: sticky window (20) + single window (30) + upper-sticky window (40, on ws 2 & ws 3)
+        // Workspace 3: sticky window (20) + upper-sticky window (40)
+        let w_single0 = make_window(10, 1 << 0, Rect::new(60.0, 150.0, 400.0, 300.0), true, "Ws0");
+        let w_sticky = make_window(
+            20,
+            (1 << 0) | (1 << 2) | (1 << 3),
+            Rect::new(500.0, 150.0, 400.0, 300.0),
+            false,
+            "StickyAll",
+        );
+        let w_single2 = make_window(30, 1 << 2, Rect::new(100.0, 160.0, 420.0, 320.0), false, "Ws2");
+        let w_upper_sticky = make_window(
+            40,
+            (1 << 2) | (1 << 3),
+            Rect::new(560.0, 160.0, 420.0, 320.0),
+            false,
+            "StickyUpper",
+        );
+        let snapshot = make_snapshot(
+            WorkspaceGrid::new(4, 1),
+            0,
+            vec![
+                vec![w_single0, w_sticky.clone()],
+                vec![],
+                vec![w_sticky.clone(), w_single2, w_upper_sticky.clone()],
+                vec![w_sticky, w_upper_sticky],
+            ],
+        );
+
+        run_headless_view_test(snapshot, |handle, any_win, cx| {
+            let draw = |cx: &mut gpui::AsyncApp| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    let _ = window.draw(cx);
+                });
+            };
+            let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                let _ = cx.update_window(any_win, |_, window, cx| {
+                    window.dispatch_event(ev, cx);
+                });
+            };
+
+            draw(cx);
+
+            // 1. Hover empty workspace 1 tile and click mc-ws-close
+            let ws1_rect = handle
+                .update(cx, |v, _, _| v.strip_layout.tiles[1].rect)
+                .unwrap();
+            dispatch(cx, mouse_move(None, ws1_rect.cx(), ws1_rect.cy()));
+            draw(cx);
+            assert_eq!(handle.update(cx, |v, _, _| v.hovered_ws).unwrap(), Some(1));
+            dispatch(
+                cx,
+                mouse_down(MouseButton::Left, ws1_rect.right() - 10.0, ws1_rect.y + 10.0),
+            );
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.grid, WorkspaceGrid::new(3, 1));
+                assert_eq!(v.windows_by_ws.len(), 3);
+
+                // Window 10 (only on ws 0) stays on bit 0
+                let w10 = v.windows_by_ws[0].iter().find(|w| w.token == 10).unwrap();
+                assert_eq!(w10.workspaces, 1 << 0);
+                assert_eq!(v.visuals[&10].info.workspaces, 1 << 0);
+
+                // Window 30 (was on ws 2) shifted down to bit 1 in BOTH windows_by_ws and visuals!
+                let w30 = v.windows_by_ws[1].iter().find(|w| w.token == 30).unwrap();
+                assert_eq!(w30.workspaces, 1 << 1);
+                assert_eq!(v.visuals[&30].info.workspaces, 1 << 1);
+
+                // Sticky window 20 (was on ws 0, 2, 3) MUST retain bit 0 AND shift bits 2,3 -> 1,2!
+                let expected_sticky_mask = (1 << 0) | (1 << 1) | (1 << 2);
+                for list in v.windows_by_ws.iter().take(3) {
+                    let w20 = list.iter().find(|w| w.token == 20).unwrap();
+                    assert_eq!(w20.workspaces, expected_sticky_mask);
+                }
+                assert_eq!(v.visuals[&20].info.workspaces, expected_sticky_mask);
+
+                // Upper sticky window 40 (was on ws 2 & 3) shifts cleanly to ws 1 & 2!
+                let expected_upper_mask = (1 << 1) | (1 << 2);
+                for list in v.windows_by_ws.iter().skip(1).take(2) {
+                    let w40 = list.iter().find(|w| w.token == 40).unwrap();
+                    assert_eq!(w40.workspaces, expected_upper_mask);
+                }
+                assert_eq!(v.visuals[&40].info.workspaces, expected_upper_mask);
+            });
+            draw(cx);
+
+            // 2. Click mc-ws-add -> adds a column (3x1 -> 4x1)
+            let add_rect = handle
+                .update(cx, |v, _, _| v.strip_layout.add_button_rect.unwrap())
+                .unwrap();
+            dispatch(cx, mouse_down(MouseButton::Left, add_rect.cx(), add_rect.cy()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.grid).unwrap(),
+                WorkspaceGrid::new(4, 1)
+            );
+            draw(cx);
+
+            // 3. Grid stepper buttons: mc-cols-plus, mc-cols-minus, mc-rows-plus, mc-rows-minus
+            let stepper_coords = |cx: &mut gpui::AsyncApp| {
+                handle
+                    .update(cx, |v, _, _| {
+                        let sw = v.metrics.screen.w;
+                        let strip_h = v.strip_layout.strip_rect.h;
+                        let top_y = ((strip_h - 66.0) * 0.5).max(8.0);
+                        let plus_x = sw - 38.0;
+                        let minus_x = sw - 90.0;
+                        let cols_y = top_y + 20.0;
+                        let rows_y = top_y + 48.0;
+                        (minus_x, plus_x, cols_y, rows_y)
+                    })
+                    .unwrap()
+            };
+
+            // mc-cols-plus: 4x1 -> 5x1
+            let (_mx, px_x, cy, _ry) = stepper_coords(cx);
+            dispatch(cx, mouse_down(MouseButton::Left, px_x, cy));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.grid).unwrap(),
+                WorkspaceGrid::new(5, 1)
+            );
+            draw(cx);
+
+            // mc-rows-plus: 5x1 -> 5x2 (10 workspaces); place a window in ws 9 to verify migration on shrink
+            let (_mx, px_x, _cy, ry) = stepper_coords(cx);
+            dispatch(cx, mouse_down(MouseButton::Left, px_x, ry));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.grid, WorkspaceGrid::new(5, 2));
+                let w_tail = make_window(99, 1 << 9, Rect::new(50.0, 50.0, 300.0, 200.0), false, "Tail");
+                v.windows_by_ws[9].push(w_tail.clone());
+                v.visuals.insert(
+                    99,
+                    WindowVisual {
+                        info: w_tail,
+                        preview: Some(dummy_render_image()),
+                        preview_w: 300.0,
+                        preview_h: 200.0,
+                        preview_hash: 99,
+                        icon: None,
+                    },
+                );
+            });
+            draw(cx);
+
+            // mc-rows-minus: 5x2 -> 5x1 -> migrates ws 9 window onto fallback ws 4!
+            let (mx, _px_x, _cy, ry) = stepper_coords(cx);
+            dispatch(cx, mouse_down(MouseButton::Left, mx, ry));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.grid, WorkspaceGrid::new(5, 1));
+                let migrated = v.windows_by_ws[4]
+                    .iter()
+                    .find(|w| w.token == 99)
+                    .expect("window from truncated row must migrate to fallback workspace 4");
+                assert_eq!(migrated.workspaces, 1 << 4);
+                assert_eq!(v.visuals[&99].info.workspaces, 1 << 4);
+            });
+            draw(cx);
+
+            // mc-cols-minus: 5x1 -> 4x1 -> migrates ws 4 window onto fallback ws 3!
+            let (mx, _px_x, cy, _ry) = stepper_coords(cx);
+            dispatch(cx, mouse_down(MouseButton::Left, mx, cy));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.grid, WorkspaceGrid::new(4, 1));
+                let migrated = v.windows_by_ws[3]
+                    .iter()
+                    .find(|w| w.token == 99)
+                    .expect("window from truncated col must migrate to fallback workspace 3");
+                assert_eq!(migrated.workspaces, 1 << 3);
+                assert_eq!(v.visuals[&99].info.workspaces, 1 << 3);
+            });
+        });
     }
 }
 

@@ -416,6 +416,30 @@ pub fn compute_workspace_strip(
     }
 }
 
+/// Computes the updated workspace bitmask for a window after an empty
+/// workspace at index `removed_ws` is removed from a single-row strip.
+///
+/// Bits strictly below `removed_ws` are preserved unchanged (keeping sticky
+/// windows visible on lower-indexed workspaces), bit `removed_ws` is cleared,
+/// and bits strictly above `removed_ws` shift down by 1.
+pub fn shift_workspace_mask_after_removal(mask: u32, removed_ws: usize) -> u32 {
+    if removed_ws >= MAX_WORKSPACES {
+        return mask;
+    }
+    let low_mask = if removed_ws == 0 {
+        0u32
+    } else {
+        (1u32 << (removed_ws as u32)) - 1
+    };
+    let low = mask & low_mask;
+    let high = if removed_ws + 1 >= MAX_WORKSPACES {
+        0u32
+    } else {
+        (mask >> (removed_ws as u32 + 1)) << (removed_ws as u32)
+    };
+    low | high
+}
+
 pub fn hit_test_strip_drop(
     layout: &WorkspaceStripLayout,
     x: f32,
@@ -619,5 +643,30 @@ mod tests {
             assert!(mw.rect.right() <= layout.tiles[0].rect.w);
             assert!(mw.rect.bottom() <= layout.tiles[0].rect.h);
         }
+    }
+
+    #[test]
+    fn shift_workspace_mask_after_removal_preserves_lower_bits_and_shifts_upper_bits() {
+        // Single workspace above removed index shifts down by 1
+        assert_eq!(shift_workspace_mask_after_removal(1 << 2, 1), 1 << 1);
+        // Single workspace below removed index stays untouched
+        assert_eq!(shift_workspace_mask_after_removal(1 << 0, 1), 1 << 0);
+        // Sticky window spanning both < ws and > ws preserves lower bits and shifts upper bits
+        assert_eq!(
+            shift_workspace_mask_after_removal((1 << 0) | (1 << 2) | (1 << 3), 1),
+            (1 << 0) | (1 << 1) | (1 << 2)
+        );
+        // Removing workspace 0 shifts every bit down by 1
+        assert_eq!(
+            shift_workspace_mask_after_removal((1 << 1) | (1 << 3), 0),
+            (1 << 0) | (1 << 2)
+        );
+        // Removing workspace 31 preserves bits 0..31 without overflow
+        assert_eq!(
+            shift_workspace_mask_after_removal((1 << 0) | (1 << 30), 31),
+            (1 << 0) | (1 << 30)
+        );
+        // Out-of-range workspace index leaves mask unchanged
+        assert_eq!(shift_workspace_mask_after_removal(0b1011, 32), 0b1011);
     }
 }

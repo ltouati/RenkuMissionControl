@@ -173,6 +173,7 @@ mod ffi {
             out_cap: i32,
         ) -> i32;
         pub fn renku_mc_focus_window(token: i32, workspace: i32) -> i32;
+        pub fn renku_mc_set_window_workspaces(token: i32, workspaces: u32) -> i32;
         pub fn renku_mc_move_window_to_workspace(token: i32, workspace: i32) -> i32;
         pub fn renku_mc_snap_active_window(
             left: f32,
@@ -716,6 +717,22 @@ pub fn focus_window(token: i32, workspace: usize) -> bool {
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = (token, ws);
+        false
+    }
+}
+
+pub fn set_window_workspaces(token: i32, workspaces: u32) -> bool {
+    if workspaces == 0 {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: validated token and non-zero u32 workspace bitmask.
+        unsafe { ffi::renku_mc_set_window_workspaces(token, workspaces) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (token, workspaces);
         false
     }
 }

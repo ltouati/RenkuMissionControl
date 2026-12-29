@@ -30,23 +30,40 @@ case_keyboard_window_snapping() {
   /boot/system/apps/Terminal < /dev/null > /dev/null 2>&1 &
   sleep 2
 
-  /boot/system/apps/MissionControl --snap left
-  sleep 0.8
-  F_LEFT="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect || true)"
-  echo "Frame after --snap left: $F_LEFT"
+  snap_frame() {
+    local zone="$1"
+    /boot/system/apps/MissionControl --snap "$zone"
+    sleep 0.6
+    local frame
+    frame="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect | head -n 1 || true)"
+    echo "Frame after --snap ${zone}: ${frame}" >&2
+    test -n "$frame"
+    printf '%s' "$frame"
+  }
+
+  F_LEFT="$(snap_frame left)"
   e2e_screenshot mc_snap_left
 
-  /boot/system/apps/MissionControl --snap right
-  sleep 0.8
-  F_RIGHT="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect || true)"
-  echo "Frame after --snap right: $F_RIGHT"
-  test -n "$F_LEFT" && test -n "$F_RIGHT" && test "$F_LEFT" != "$F_RIGHT"
+  F_RIGHT="$(snap_frame right)"
+  test "$F_LEFT" != "$F_RIGHT"
   e2e_screenshot mc_snap_right
 
-  /boot/system/apps/MissionControl --snap maximize
-  sleep 0.5
-  /boot/system/apps/MissionControl --snap center
-  sleep 0.5
+  F_TL="$(snap_frame top-left)"
+  F_TR="$(snap_frame top-right)"
+  F_BL="$(snap_frame bottom-left)"
+  F_BR="$(snap_frame bottom-right)"
+  e2e_screenshot mc_snap_bottom_right
+
+  F_MAX="$(snap_frame maximize)"
+  F_CENTER="$(snap_frame center)"
+  e2e_screenshot mc_snap_center
+
+  UNIQUE_FRAMES="$(printf '%s\n' \
+    "$F_LEFT" "$F_RIGHT" "$F_TL" "$F_TR" "$F_BL" "$F_BR" "$F_MAX" "$F_CENTER" \
+    | sort -u | wc -l | tr -d ' ')"
+  echo "Distinct frames across all 8 snap zones: $UNIQUE_FRAMES"
+  test "$UNIQUE_FRAMES" -eq 8
+
   e2e_kill_app "apps/Terminal"
 }
 
@@ -102,6 +119,45 @@ case_standalone_workspace_slide_and_reduce_motion() {
   /boot/system/apps/MissionControl --switch-workspace left --reduce-motion
 }
 
+case_vertical_workspace_switch_2x2() {
+  /boot/system/apps/MissionControl --keep-open --force-overlay --grid 2x2 --appearance dark --locale en --workspace 1 \
+    < /dev/null > /tmp/mc_2x2_vert.log 2>&1 &
+  MC_PID=$!
+  e2e_wait_proc "apps/MissionControl" 15
+  sleep 2
+  kill -0 "$MC_PID"
+
+  # Route vertical 'MCsw' workspace switch IPC (down: Row 1 -> Row 2, up: Row 2 -> Row 1)
+  /boot/system/apps/MissionControl --switch-workspace down
+  sleep 1
+  kill -0 "$MC_PID"
+  e2e_screenshot mc_2x2_switch_down
+
+  /boot/system/apps/MissionControl --switch-workspace up
+  sleep 1
+  kill -0 "$MC_PID"
+  e2e_screenshot mc_2x2_switch_up
+
+  # Route 'MCtg' toggle-dismiss IPC -> overlay must self-exit cleanly
+  /boot/system/apps/MissionControl
+  DISMISSED=0
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$MC_PID" 2>/dev/null; then
+      DISMISSED=1
+      break
+    fi
+    sleep 0.25
+  done
+  test "$DISMISSED" -eq 1
+  wait "$MC_PID" 2>/dev/null || true
+
+  # Standalone vertical workspace switches on the OS 2x2 grid
+  /boot/system/apps/MissionControl --switch-workspace down --reduce-motion
+  sleep 0.5
+  /boot/system/apps/MissionControl --switch-workspace up --reduce-motion
+  sleep 0.5
+}
+
 case_empty_workspace_light_fr() {
   /boot/system/apps/MissionControl --keep-open --force-overlay --appearance light --locale fr --workspace 1 \
     < /dev/null > /tmp/mc_empty_fr.log 2>&1 &
@@ -115,7 +171,8 @@ case_empty_workspace_light_fr() {
 }
 
 e2e_run "Symlink, --install-shortcuts (8 bindings) & negative CLI exit-2 checks" case_symlink_shortcuts_and_cli_validation
-e2e_run "Deskbar-aware window snapping (--snap left/right/maximize/center)" case_keyboard_window_snapping
+e2e_run "Deskbar-aware window snapping (all 8 zones: left/right/quarters/maximize/center)" case_keyboard_window_snapping
 e2e_run "Live 3x2 Exposé + MCsw workspace switch IPC + MCtg animated toggle-dismiss" case_expose_3x2_mcsw_and_mctg_toggle_ipc
 e2e_run "Workspace slide mid-transition (--preview-progress 0.5) & --reduce-motion" case_standalone_workspace_slide_and_reduce_motion
+e2e_run "2x2 grid vertical workspace switching (--switch-workspace down/up IPC & standalone)" case_vertical_workspace_switch_2x2
 e2e_run "Empty workspace Exposé (Light FR)" case_empty_workspace_light_fr

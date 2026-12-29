@@ -783,14 +783,22 @@ renku_mc_focus_window(int32_t token, int32_t workspace)
 }
 
 int32_t
-renku_mc_move_window_to_workspace(int32_t token, int32_t workspace)
+renku_mc_set_window_workspaces(int32_t token, uint32_t workspaces)
 {
-	if (workspace < 0 || workspace >= 32)
+	if (workspaces == 0)
 		return -1;
 	SetWindowWorkspacesFn fn = resolve_set_window_workspaces();
 	if (fn == nullptr)
 		return -2;
-	return fn(token, 1u << static_cast<uint32>(workspace)) == B_OK ? 0 : -3;
+	return fn(token, workspaces) == B_OK ? 0 : -3;
+}
+
+int32_t
+renku_mc_move_window_to_workspace(int32_t token, int32_t workspace)
+{
+	if (workspace < 0 || workspace >= 32)
+		return -1;
+	return renku_mc_set_window_workspaces(token, 1u << static_cast<uint32>(workspace));
 }
 
 int32_t
