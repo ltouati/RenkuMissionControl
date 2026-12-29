@@ -2208,12 +2208,17 @@ mod tests {
                 });
 
                 // 3. Third toggle re-opens instantaneously from warm hidden state
+                // and reuses cached previews with zero synchronous re-capture.
                 let _ = handle.update(cx, |v, window, cx| {
                     v.handle_toggle_ipc(window, cx);
                     assert!(!v.is_hidden);
                     assert!(v.timeline.is_animating());
                     assert!(v.force_initial_live_refresh);
                     assert!(v.wallpapers_by_ws.contains_key(&0));
+                    assert!(
+                        !should_capture_sync_on_wake(true, 0),
+                        "cached previews must skip sync capture on warm wake"
+                    );
                     v.shutdown_native_resources();
                 });
 
