@@ -5,6 +5,7 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "haiku" {
         println!("cargo:rerun-if-changed=cpp/mission_control_bridge.cpp");
+        println!("cargo:rerun-if-changed=cpp/desktop_window_match.h");
         println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
         println!("cargo:rerun-if-env-changed=RENKU_CROSS_TOOLS");
         println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");

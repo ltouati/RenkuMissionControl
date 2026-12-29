@@ -1,6 +1,8 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
+#include "desktop_window_match.h"
+
 #include <Application.h>
 #include <Bitmap.h>
 #include <DataIO.h>
@@ -154,6 +156,15 @@ is_ignored_team(team_id team, team_id selfTeam, char* outAppName, size_t appName
 }
 
 static bool
+is_tracker_desktop_window(const client_window_info* info)
+{
+	if (info == nullptr)
+		return false;
+	return renku_mc::is_desktop_window_attrs(
+		info->feel, info->tab_height, info->border_size, info->name);
+}
+
+static bool
 is_candidate_window(const client_window_info* info, team_id selfTeam,
 	char* outAppName, size_t appNameCap)
 {
@@ -169,11 +180,9 @@ is_candidate_window(const client_window_info* info, team_id selfTeam,
 		return false;
 	if (is_ignored_team(info->team, selfTeam, outAppName, appNameCap))
 		return false;
-	// Exclude Tracker's full-screen Desktop window (named "Desktop" with no tab)
-	if (info->tab_height <= 0.0f && info->border_size <= 0.0f
-		&& std::strcmp(info->name, "Desktop") == 0) {
-		return true == false;
-	}
+	// Exclude Tracker's full-screen Desktop window across all locales.
+	if (is_tracker_desktop_window(info))
+		return false;
 	return true;
 }
 
@@ -1289,10 +1298,9 @@ renku_mc_capture_special_window(int32_t kind, int32_t max_w, int32_t max_h,
 			client_window_info* info = get_window_info(tokens[i]);
 			if (info == nullptr)
 				continue;
-			// Tracker Desktop wallpaper window
-			bool match = (info->show_hide_level == 0
-				&& info->tab_height <= 0.0f && info->border_size <= 0.0f
-				&& std::strcmp(info->name, "Desktop") == 0);
+			// Tracker Desktop wallpaper window (locale-independent via kDesktopWindowFeel)
+			bool match = (info->show_hide_level <= 0
+				&& is_tracker_desktop_window(info));
 			if (match) {
 				foundToken = info->server_token;
 				float b = info->border_size > 0.0f ? info->border_size : 0.0f;
@@ -1641,9 +1649,8 @@ compose_workspace_bitmap_no_deskbar(int32 ws, int32 sw, int32 sh)
 			client_window_info* info = get_window_info(tokens[i]);
 			if (info == nullptr)
 				continue;
-			bool isDesktop = (info->show_hide_level == 0
-				&& info->tab_height <= 0.0f && info->border_size <= 0.0f
-				&& std::strcmp(info->name, "Desktop") == 0);
+			bool isDesktop = (info->show_hide_level <= 0
+				&& is_tracker_desktop_window(info));
 			int32 tok = info->server_token;
 			free(info);
 			if (isDesktop) {
