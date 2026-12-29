@@ -25,7 +25,9 @@ use renku_mission_control::expose_layout::{
     solve_expose_layout,
 };
 use renku_mission_control::i18n::Catalog;
-use renku_mission_control::live_refresh::{LiveRefreshSchedule, LiveRefreshWorker, sampled_bgra_hash};
+use renku_mission_control::live_refresh::{
+    LiveRefreshSchedule, LiveRefreshWorker, sampled_bgra_hash, should_capture_sync_on_wake,
+};
 use renku_mission_control::workspaces::{
     StripDropTarget, SwitchDirection, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
     hit_test_strip_drop, shift_workspace_mask_after_removal, slide_vector_for_transition,
@@ -42,6 +44,7 @@ pub struct MissionControlView {
     pub grid_override: Option<WorkspaceGrid>,
     pub resident_mode: bool,
     pub is_hidden: bool,
+    pub force_initial_live_refresh: bool,
     pub live_pump_gen: u64,
     pub capture_session: bridge::PreviewCaptureSession,
     pub team_icon_cache: HashMap<i32, Option<Arc<RenderImage>>>,
@@ -161,6 +164,7 @@ impl MissionControlView {
             grid_override: config.grid_override,
             resident_mode: config.resident_mode,
             is_hidden: config.start_hidden,
+            force_initial_live_refresh: false,
             live_pump_gen: 0,
             capture_session: bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H),
             team_icon_cache,
@@ -314,13 +318,20 @@ impl MissionControlView {
                     }
 
                     // 2. Enqueue the next round-robin batch when not animating/dragging
-                    let paused = LiveRefreshSchedule::is_paused(
+                    // (or allow a single parallel first-pass burst right after resident
+                    // wake so cached previews refresh in parallel during the enter glide).
+                    let is_initial_burst = view.force_initial_live_refresh;
+                    let can_submit = LiveRefreshSchedule::should_submit_batch(
                         view.timeline.is_animating(),
                         view.slide.is_some() || view.pending_switch_ws.is_some(),
                         view.drag.is_some(),
                         view.dismiss_dispatched,
+                        is_initial_burst,
                     );
-                    if !paused {
+                    if can_submit {
+                        if is_initial_burst {
+                            view.force_initial_live_refresh = false;
+                        }
                         let live_tokens: Vec<i32> = view
                             .windows_by_ws
                             .get(view.active_workspace)
@@ -332,8 +343,13 @@ impl MissionControlView {
                             })
                             .unwrap_or_default();
                         total_windows = live_tokens.len();
+                        let batch_limit = if is_initial_burst {
+                            total_windows.clamp(LIVE_REFRESH_MAX_BATCH, 8)
+                        } else {
+                            LIVE_REFRESH_MAX_BATCH
+                        };
                         let batch: Vec<(i32, u64)> = schedule
-                            .next_batch(&live_tokens, LIVE_REFRESH_MAX_BATCH)
+                            .next_batch(&live_tokens, batch_limit)
                             .into_iter()
                             .map(|tok| {
                                 let prev_hash = view
@@ -375,6 +391,7 @@ impl MissionControlView {
 
     pub fn enter_hidden_standby(&mut self, window: &mut Window) {
         self.is_hidden = true;
+        self.force_initial_live_refresh = false;
         self.dismiss_dispatched = false;
         self.drag = None;
         self.slide = None;
@@ -383,6 +400,7 @@ impl MissionControlView {
         self.hovered_token = None;
         self.hovered_ws = None;
         self.live_pump_gen = self.live_pump_gen.wrapping_add(1);
+        let _ = self.live_worker.drain_updates();
         bridge::set_overlay_visible_ipc(false);
         bridge::keep_window_previews(false);
         self.platform.set_window_visible(window.window_handle(), false);
@@ -438,10 +456,14 @@ impl MissionControlView {
             self.deskbar = Some((db_img, db_rect));
         }
 
-        // Refresh window list and capture active-workspace previews via our
-        // persistent `PreviewCaptureSession` (zero per-window BBitmap allocs).
+        // Refresh window list with zero-blocking cached-preview wake: reuse any
+        // cached preview from `old_visuals` in 0 ms, cap synchronous capture to
+        // at most `MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE` brand-new uncached
+        // windows, and refresh all visible windows in parallel on `live_worker`
+        // during the enter glide.
         let mut old_visuals = std::mem::take(&mut self.visuals);
         let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
+        let mut sync_captures = 0usize;
         for ws in 0..workspace_count {
             let list = if ws < live_grid.total() {
                 bridge::list_windows(ws as i32)
@@ -466,23 +488,18 @@ impl MissionControlView {
                     prev.as_ref().and_then(|v| v.icon.clone())
                 };
 
+                let has_cached_preview = prev.as_ref().is_some_and(|v| v.preview.is_some());
                 let (preview, pw, ph, preview_hash) = if is_active_ws
-                    && let Some(cap) = self.capture_session.capture(win.token)
+                    && should_capture_sync_on_wake(has_cached_preview, sync_captures)
                 {
-                    let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
-                    if prev
-                        .as_ref()
-                        .is_some_and(|v| v.preview_hash == hash && v.preview.is_some())
-                    {
-                        let prev_vis = prev.expect("checked Some above");
-                        (prev_vis.preview, prev_vis.preview_w, prev_vis.preview_h, hash)
-                    } else {
-                        if let Some(old_img) = prev.and_then(|v| v.preview) {
-                            self.stale_images.push(old_img);
-                        }
+                    sync_captures += 1;
+                    if let Some(cap) = self.capture_session.capture(win.token) {
+                        let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
                         let w = cap.width as f32;
                         let h = cap.height as f32;
                         (bgra_to_render_image(cap.width, cap.height, cap.bgra), w, h, hash)
+                    } else {
+                        (None, win.frame.w.max(240.0), win.frame.h.max(160.0), 0)
                     }
                 } else if let Some(prev_vis) = prev {
                     (prev_vis.preview, prev_vis.preview_w, prev_vis.preview_h, prev_vis.preview_hash)
@@ -543,6 +560,7 @@ impl MissionControlView {
         self.trace_frame = 0;
 
         bridge::set_overlay_visible_ipc(true);
+        self.force_initial_live_refresh = true;
         self.platform.set_window_visible(window.window_handle(), true);
         self.spawn_live_refresh_pump(window, cx);
         window.focus(&self.focus_handle, cx);
@@ -550,10 +568,11 @@ impl MissionControlView {
 
         if self.trace_enabled {
             eprintln!(
-                "[mc-trace] resident-wake ready in {:.1}ms (cached_wp={} wins={})",
+                "[mc-trace] resident-wake ready in {:.1}ms (cached_wp={} wins={} sync_cap={})",
                 t_wake.elapsed().as_secs_f64() * 1000.0,
                 self.wallpapers_by_ws.contains_key(&self.active_workspace),
                 self.slots.len(),
+                sync_captures,
             );
         }
     }
@@ -2162,10 +2181,12 @@ mod tests {
                 });
 
                 // 1. First toggle wakes resident daemon immediately with cached wallpaper
+                // and arms the parallel initial live-refresh burst.
                 let _ = handle.update(cx, |v, window, cx| {
                     v.handle_toggle_ipc(window, cx);
                     assert!(!v.is_hidden);
                     assert_eq!(v.timeline.phase(), TimelinePhase::Entering);
+                    assert!(v.force_initial_live_refresh, "resident wake must arm parallel initial refresh");
                     assert!(v.wallpapers_by_ws.contains_key(&0), "cached wallpaper must survive wake");
                 });
 
@@ -2180,6 +2201,7 @@ mod tests {
                     assert!(matches!(v.pose.phase, TimelinePhase::Dismissed { .. }));
                     v.finish_dismiss_if_ready(window, cx);
                     assert!(v.is_hidden, "resident dismiss must enter hidden standby");
+                    assert!(!v.force_initial_live_refresh, "standby must clear pending initial burst");
                     assert!(!v.native_cleaned_up, "resident standby must stay alive");
                     assert_ne!(v.live_pump_gen, gen_before, "standby must stop live refresh pump");
                     assert!(v.wallpapers_by_ws.contains_key(&0), "cached wallpaper must survive hide");
@@ -2190,6 +2212,7 @@ mod tests {
                     v.handle_toggle_ipc(window, cx);
                     assert!(!v.is_hidden);
                     assert!(v.timeline.is_animating());
+                    assert!(v.force_initial_live_refresh);
                     assert!(v.wallpapers_by_ws.contains_key(&0));
                     v.shutdown_native_resources();
                 });

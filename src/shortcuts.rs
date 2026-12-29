@@ -44,7 +44,28 @@ pub fn resolve_binary(system_path: &str, user_path: &str) -> String {
     system_path.to_string()
 }
 
+pub fn resolve_toggle_binary(
+    system_toggle_path: &str,
+    user_toggle_path: &str,
+    app_fallback: &str,
+) -> String {
+    if Path::new(user_toggle_path).exists() {
+        return user_toggle_path.to_string();
+    }
+    if Path::new(system_toggle_path).exists() {
+        return system_toggle_path.to_string();
+    }
+    app_fallback.to_string()
+}
+
 pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding> {
+    default_mission_control_shortcuts_with_toggle(bin_path, bin_path)
+}
+
+pub fn default_mission_control_shortcuts_with_toggle(
+    bin_path: &str,
+    toggle_bin: &str,
+) -> Vec<ShortcutBinding> {
     let snap_req = HAIKU_MOD_CONTROL | HAIKU_MOD_COMMAND;
     let snap_forb = HAIKU_MOD_SHIFT | HAIKU_MOD_OPTION;
 
@@ -52,7 +73,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
         ShortcutBinding {
             display_keys: "F3",
             command_display: format!("{bin_path} --toggle-f3"),
-            argv: vec![bin_path.to_string()],
+            argv: vec![toggle_bin.to_string()],
             match_substr: "MissionControl --toggle-f3".to_string(),
             key_code: HAIKU_KEY_F3,
             required_mods: 0,
@@ -61,7 +82,7 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
         ShortcutBinding {
             display_keys: "Ctrl+Up",
             command_display: format!("{bin_path} --toggle-ctrl-up"),
-            argv: vec![bin_path.to_string()],
+            argv: vec![toggle_bin.to_string()],
             match_substr: "MissionControl --toggle-ctrl-up".to_string(),
             key_code: HAIKU_KEY_UP,
             required_mods: HAIKU_MOD_CONTROL,
@@ -135,13 +156,19 @@ pub fn default_mission_control_shortcuts(bin_path: &str) -> Vec<ShortcutBinding>
 pub fn install_shortcuts() -> Result<Vec<String>, String> {
     let home = renku_kit::user_home_dir("/boot/home");
     let user_bin = home.join("config/apps/MissionControl");
+    let user_toggle = home.join("config/bin/mc-toggle");
     let shortcuts_path = home.join("config/settings/shortcuts_settings");
     let shortcuts_path_str = shortcuts_path.to_string_lossy().into_owned();
     let bin = resolve_binary(
         "/boot/system/apps/MissionControl",
         &user_bin.to_string_lossy(),
     );
-    let bindings = default_mission_control_shortcuts(&bin);
+    let toggle_bin = resolve_toggle_binary(
+        "/boot/system/bin/mc-toggle",
+        &user_toggle.to_string_lossy(),
+        &bin,
+    );
+    let bindings = default_mission_control_shortcuts_with_toggle(&bin, &toggle_bin);
     let mut out = Vec::with_capacity(bindings.len());
     // Hold one serialized O_NOFOLLOW/0600 lock around the shortcuts_settings
     // batch update, failing closed on symlink/IO errors (MC-H2) and unlocking
@@ -230,5 +257,28 @@ mod tests {
             bindings[4].argv,
             vec!["/boot/system/apps/MissionControl", "--snap", "left"]
         );
+    }
+
+    #[test]
+    fn f3_and_ctrl_up_use_mc_toggle_while_preserving_replace_match_substr() {
+        let bindings = default_mission_control_shortcuts_with_toggle(
+            "/boot/system/apps/MissionControl",
+            "/boot/system/bin/mc-toggle",
+        );
+        assert_eq!(bindings[0].argv, vec!["/boot/system/bin/mc-toggle"]);
+        assert_eq!(bindings[0].match_substr, "MissionControl --toggle-f3");
+        assert_eq!(bindings[1].argv, vec!["/boot/system/bin/mc-toggle"]);
+        assert_eq!(bindings[1].match_substr, "MissionControl --toggle-ctrl-up");
+        // Workspace switch & snap stay on full MissionControl binary
+        assert_eq!(bindings[2].argv[0], "/boot/system/apps/MissionControl");
+        assert_eq!(bindings[4].argv[0], "/boot/system/apps/MissionControl");
+
+        // Fallback when neither system nor user mc-toggle exists returns app_fallback
+        let fallback = resolve_toggle_binary(
+            "/nonexistent/system/bin/mc-toggle",
+            "/nonexistent/user/bin/mc-toggle",
+            "/boot/system/apps/MissionControl",
+        );
+        assert_eq!(fallback, "/boot/system/apps/MissionControl");
     }
 }

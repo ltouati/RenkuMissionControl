@@ -17,6 +17,7 @@ HAIKU_BUILD="${HAIKU_BUILD:-$ROOT_DIR/../haiku-nvmm/generated.x86_64}"
 TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 
 MC_BIN="${MC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-mission-control}"
+MC_TOGGLE_BIN="${MC_TOGGLE_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/mc-toggle}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 
 PACKAGE_TOOL="${PACKAGE_TOOL:-}"
@@ -50,6 +51,25 @@ if command -v readelf >/dev/null 2>&1 && readelf -rW "$MC_BIN" | grep -q "R_X86_
   exit 1
 fi
 
+if [[ ! -f "$MC_TOGGLE_BIN" ]]; then
+  CROSS_CXX="${CXX_x86_64_unknown_haiku:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+  CROSS_SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
+  if [[ -x "$CROSS_CXX" ]]; then
+    mkdir -p "$(dirname "$MC_TOGGLE_BIN")"
+    "$CROSS_CXX" --sysroot="$CROSS_SYSROOT" -std=c++17 -O2 -s -fno-exceptions -fno-rtti \
+      -Wall -Wextra -Werror "$ROOT_DIR/cpp/mc_toggle.cpp" -o "$MC_TOGGLE_BIN" \
+      -L"$CROSS_SYSROOT/boot/system/develop/lib" -L"$CROSS_SYSROOT/boot/system/lib" \
+      -L/system/develop/lib -L/system/lib -lbe -lroot
+  else
+    echo "Error: missing fast toggle binary $MC_TOGGLE_BIN and no cross-g++ found." >&2
+    exit 1
+  fi
+fi
+if command -v readelf >/dev/null 2>&1 && readelf -rW "$MC_TOGGLE_BIN" | grep -q "R_X86_64_TPOFF"; then
+  echo "Error: $MC_TOGGLE_BIN contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
+  exit 1
+fi
+
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
@@ -62,6 +82,8 @@ mkdir -p "$OUT_DIR"
 
 cp "$MC_BIN" "$STAGE_DIR/apps/MissionControl"
 chmod 0755 "$STAGE_DIR/apps/MissionControl"
+cp "$MC_TOGGLE_BIN" "$STAGE_DIR/bin/mc-toggle"
+chmod 0755 "$STAGE_DIR/bin/mc-toggle"
 
 # Embed native Haiku HVIF icon, app_signature, app_flags & BFS attributes
 if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then

@@ -15,6 +15,7 @@ provides {
 	renku_mission_control = @VERSION@
 	app:RenkuMissionControl = @VERSION@
 	cmd:renku_mission_control = @VERSION@
+	cmd:mc_toggle = @VERSION@
 }
 requires {
 	haiku

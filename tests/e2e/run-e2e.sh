@@ -11,11 +11,13 @@ SC_FILE="/boot/home/config/settings/shortcuts_settings"
 case_symlink_shortcuts_and_cli_validation() {
   test -x /boot/system/apps/MissionControl
   test -x /boot/system/bin/renku-mission-control
+  test -x /boot/system/bin/mc-toggle
 
   SC_OUT="$(/boot/system/apps/MissionControl --install-shortcuts)"
   echo "$SC_OUT"
   test -s "$SC_FILE"
   grep -qa "MissionControl" "$SC_FILE"
+  grep -qa "mc-toggle" "$SC_FILE"
 
   # Negative CLI validation must exit 2
   RC1=0
@@ -187,15 +189,15 @@ case_resident_daemon_instant_reopen_and_quit() {
   sleep 1.5
   kill -0 "$D_PID"
 
-  # 2. First toggle wakes daemon and opens Exposé with cached wallpaper
-  /boot/system/apps/MissionControl
+  # 2. First toggle via fast C++ mc-toggle wakes daemon with cached wallpaper
+  /boot/system/bin/mc-toggle
   sleep 1.5
   kill -0 "$D_PID"
   grep -q 'resident-wake ready' /tmp/mc_daemon.log
   e2e_screenshot mc_resident_open
 
-  # 3. Second toggle dismisses Exposé into hidden standby WITHOUT exiting daemon
-  /boot/system/apps/MissionControl
+  # 3. Second toggle via mc-toggle dismisses Exposé into hidden standby WITHOUT exiting daemon
+  /boot/system/bin/mc-toggle
   sleep 1.5
   kill -0 "$D_PID"
 
@@ -206,16 +208,17 @@ case_resident_daemon_instant_reopen_and_quit() {
   sleep 0.4
   kill -0 "$D_PID"
 
-  # 5. Third toggle re-opens instantaneously a second time
-  /boot/system/apps/MissionControl
+  # 5. Third toggle via mc-toggle re-opens instantaneously with zero sync preview captures
+  /boot/system/bin/mc-toggle
   sleep 1.2
   kill -0 "$D_PID"
   WAKE_COUNT="$(grep -c 'resident-wake ready' /tmp/mc_daemon.log || true)"
   echo "Resident wake count: $WAKE_COUNT"
   test "$WAKE_COUNT" -ge 2
+  grep -q 'resident-wake ready.*sync_cap=0' /tmp/mc_daemon.log
 
-  # 6. --quit cleanly shuts down the resident daemon
-  /boot/system/apps/MissionControl --quit
+  # 6. mc-toggle --quit forwards flags to MissionControl and shuts down daemon cleanly
+  /boot/system/bin/mc-toggle --quit
   EXITED=0
   for _ in $(seq 1 25); do
     if ! kill -0 "$D_PID" 2>/dev/null; then

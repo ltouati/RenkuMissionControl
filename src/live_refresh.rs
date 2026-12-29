@@ -50,6 +50,22 @@ pub fn sampled_bgra_hash(width: u32, height: u32, bgra: &[u8]) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
 
+/// Maximum number of brand-new (uncached) windows captured synchronously during
+/// a resident-daemon wake before handing the rest off to `LiveRefreshWorker`.
+pub const MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE: usize = 2;
+
+/// Decides whether `reopen_from_hidden()` should perform a synchronous
+/// `get_window_preview()` IPC round-trip for a window on the active workspace.
+///
+/// Windows that already have a cached preview reuse it in 0 ms and refresh
+/// asynchronously on `LiveRefreshWorker` during the enter glide; brand-new
+/// uncached windows are capped at `MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE` so
+/// wake latency stays bounded regardless of open window count.
+#[must_use]
+pub fn should_capture_sync_on_wake(has_cached_preview: bool, sync_captures_so_far: usize) -> bool {
+    !has_cached_preview && sync_captures_so_far < MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE
+}
+
 /// Coordinates pause conditions, adaptive cadence, and round-robin token
 /// batching for the Mission Control background live-preview worker.
 #[derive(Debug, Default, Clone)]
@@ -71,6 +87,25 @@ impl LiveRefreshSchedule {
         is_dismissed: bool,
     ) -> bool {
         is_animating || is_sliding || is_dragging || is_dismissed
+    }
+
+    /// Returns whether the live-refresh pump should enqueue a capture batch on
+    /// the current tick. When `force_initial_refresh` is set right after a
+    /// resident wake, one parallel refresh burst is allowed to run on the
+    /// background worker while the enter animation glides so cached previews
+    /// update to live content without blocking Frame 1.
+    #[must_use]
+    pub fn should_submit_batch(
+        is_animating: bool,
+        is_sliding: bool,
+        is_dragging: bool,
+        is_dismissed: bool,
+        force_initial_refresh: bool,
+    ) -> bool {
+        if is_sliding || is_dragging || is_dismissed {
+            return false;
+        }
+        force_initial_refresh || !is_animating
     }
 
     #[must_use]
@@ -271,6 +306,13 @@ mod tests {
         assert!(LiveRefreshSchedule::is_paused(false, false, true, false));
         assert!(LiveRefreshSchedule::is_paused(false, false, false, true));
 
+        // Initial wake burst bypasses enter animation pause, but never sliding/dragging/dismissed.
+        assert!(LiveRefreshSchedule::should_submit_batch(true, false, false, false, true));
+        assert!(!LiveRefreshSchedule::should_submit_batch(true, false, false, false, false));
+        assert!(!LiveRefreshSchedule::should_submit_batch(true, true, false, false, true));
+        assert!(!LiveRefreshSchedule::should_submit_batch(true, false, true, false, true));
+        assert!(!LiveRefreshSchedule::should_submit_batch(true, false, false, true, true));
+
         let t1 = LiveRefreshSchedule::tick_interval_ms(1);
         let t4 = LiveRefreshSchedule::tick_interval_ms(4);
         let t10 = LiveRefreshSchedule::tick_interval_ms(10);
@@ -279,6 +321,26 @@ mod tests {
             "1-window interval should target ~15-30 FPS, got {t1}"
         );
         assert!(t1 <= t4 && t4 <= t10, "interval must scale monotonically: {t1}, {t4}, {t10}");
+    }
+
+    #[test]
+    fn wake_capture_policy_reuses_cached_previews_and_caps_new_sync_captures() {
+        // Cached windows NEVER block resident wake with synchronous captures.
+        assert!(!should_capture_sync_on_wake(true, 0));
+        assert!(!should_capture_sync_on_wake(true, 1));
+
+        // Brand-new uncached windows capture synchronously up to the cap, then defer to worker.
+        for i in 0..MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE {
+            assert!(should_capture_sync_on_wake(false, i));
+        }
+        assert!(!should_capture_sync_on_wake(
+            false,
+            MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE
+        ));
+        assert!(!should_capture_sync_on_wake(
+            false,
+            MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE + 5
+        ));
     }
 
     #[test]

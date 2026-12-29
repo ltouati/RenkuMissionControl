@@ -59,6 +59,8 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror cpp/test_desktop_window_match.cpp -o /tmp/test_desktop_window_match
           /tmp/test_desktop_window_match
+          g++ -std=c++17 -Wall -Wextra -Werror cpp/test_mc_toggle_logic.cpp -o /tmp/test_mc_toggle_logic
+          /tmp/test_mc_toggle_logic
 
       - name: Run Clippy (-D warnings)
         run: cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
@@ -169,6 +171,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
+          "$CXX_x86_64_unknown_haiku" --sysroot="$HAIKU_SYSROOT" -std=c++17 -O2 -s -fno-exceptions -fno-rtti \
+            -Wall -Wextra -Werror cpp/mc_toggle.cpp -o target/x86_64-unknown-haiku/release/mc-toggle \
+            -L/system/develop/lib -L/system/lib -Wl,-rpath-link,/system/lib -lbe -lroot
+          ls -lh target/x86_64-unknown-haiku/release/mc-toggle
 
       - name: Package RenkuOS .hpkg & SHA-256 checksum
         env:
