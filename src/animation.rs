@@ -24,12 +24,12 @@ pub const SPACE_BOUNCE_PEAK_PX: f32 = 54.0;
 pub const MAX_VIGNETTE_ALPHA: f32 = 0.42;
 /// Cap per-frame delta so a single GPU upload or compositor hiccup never
 /// teleports the enter/exit morph across the screen in one jump, while keeping
-/// enter duration snappy (~240–320 ms) across both 60 Hz local and 30 Hz remote.
-pub const MAX_FRAME_DT_SECS: f32 = 0.032;
-/// Hold the initial enter pose across GPUI's pre-draw layout render, Frame 1
-/// (atlas upload + deferred atomic window show), and Frame 2 (3D underlay
-/// promotion) so the enter glide begins smoothly at full zero-copy frame rate.
-pub const INITIAL_WARMUP_FRAMES: u8 = 3;
+/// enter/exit responsive (~240–450 ms) across 60 Hz, 30 Hz, and HiDPI Venus.
+pub const MAX_FRAME_DT_SECS: f32 = 0.075;
+/// Hold the initial enter pose only across GPUI's non-presented pre-draw layout
+/// pass so the very first presented frame immediately starts gliding into Exposé
+/// instead of freezing a static desktop screenshot before moving.
+pub const INITIAL_WARMUP_FRAMES: u8 = 1;
 
 /// Fraction of strip height used for the slide-in travel distance so every
 /// strip control stays inside the viewport on Frame 1 (uploading all strip
@@ -144,15 +144,17 @@ impl MissionTimeline {
                 }
                 self.elapsed_secs += dt;
                 let u = (self.elapsed_secs / ENTER_DURATION_SECS).clamp(0.0, 1.0);
-                if u >= 1.0 {
+                // EaseOutCubic(0.98) == 0.999992 (sub-pixel identical to 1.0), so
+                // snap to Open instead of burning an extra duplicate GPU frame.
+                if u >= 0.98 {
                     self.phase = TimelinePhase::Open;
                     self.last_morph_t = 1.0;
                     self.pose_for_progress(1.0)
                 } else {
-                    let morph_t = ease(EaseInOutQuad, 0.0f32, 1.0f32, u);
-                    let vignette_alpha = ease(EaseInOutQuad, 0.0f32, MAX_VIGNETTE_ALPHA, u);
+                    let morph_t = ease(EaseOutCubic, 0.0f32, 1.0f32, u);
+                    let vignette_alpha = ease(EaseOutCubic, 0.0f32, MAX_VIGNETTE_ALPHA, u);
                     let strip_travel = self.strip_height * STRIP_TRAVEL_RATIO;
-                    let strip_offset_y = ease(EaseInOutQuad, -strip_travel, 0.0f32, u);
+                    let strip_offset_y = ease(EaseOutCubic, -strip_travel, 0.0f32, u);
                     let strip_alpha = ease(EaseOutCubic, 0.0f32, 1.0f32, u);
                     let (pill_alpha, pill_offset_y) = sample_staggered_pill_sequence(u);
                     self.last_morph_t = morph_t;
@@ -707,17 +709,17 @@ mod tests {
         assert!(p0.strip_alpha < 0.05);
         assert!(p0.pill_alpha < 0.05);
 
-        // Advance halfway via realistic 16ms frames (EaseInOutQuad -> ~0.50 at 128ms/240ms)
+        // Advance partway via realistic 16ms frames (EaseOutCubic -> crisp immediate glide)
         let mut p_mid = p0;
-        for _ in 0..8 {
+        for _ in 0..4 {
             p_mid = tl.advance(0.016);
         }
         assert_eq!(p_mid.phase, TimelinePhase::Entering);
-        assert!(p_mid.morph_t > 0.35 && p_mid.morph_t < 0.75, "mid={}", p_mid.morph_t);
+        assert!(p_mid.morph_t > 0.35 && p_mid.morph_t < 0.85, "mid={}", p_mid.morph_t);
         assert!(p_mid.vignette_alpha > 0.15);
 
         let mut p_end = p_mid;
-        for _ in 0..10 {
+        for _ in 0..14 {
             p_end = tl.advance(0.016);
         }
         assert_eq!(p_end.phase, TimelinePhase::Open);
@@ -781,26 +783,21 @@ mod tests {
     }
 
     #[test]
-    fn warmup_holds_at_zero_and_dt_clamp_prevents_stall_teleport() {
+    fn warmup_holds_predraw_at_zero_and_dt_clamp_prevents_stall_teleport() {
         let mut tl = MissionTimeline::new(112.0, false);
-        // Frame 1 GPU upload stall (220ms) must NOT teleport enter animation!
+        // Pre-draw layout pass (even if preceded by a stall) holds at 0.0
         let f1 = tl.advance(0.22);
         assert_eq!(f1.phase, TimelinePhase::Entering);
         assert!(f1.morph_t <= 1e-4, "warmup f1 should hold at 0, got {}", f1.morph_t);
-        let f2 = tl.advance(0.08);
-        assert_eq!(f2.phase, TimelinePhase::Entering);
-        assert!(f2.morph_t <= 1e-4, "warmup f2 should hold at 0, got {}", f2.morph_t);
-        let f3_w = tl.advance(0.08);
-        assert_eq!(f3_w.phase, TimelinePhase::Entering);
-        assert!(f3_w.morph_t <= 1e-4, "warmup f3 should hold at 0, got {}", f3_w.morph_t);
 
-        // Even a subsequent 200ms hiccup is clamped to MAX_FRAME_DT_SECS
-        let f4 = tl.advance(0.20);
-        assert_eq!(f4.phase, TimelinePhase::Entering);
+        // Even a huge 200ms hiccup on the next frame is clamped to MAX_FRAME_DT_SECS
+        // so it never teleports straight to Open in a single frame.
+        let f2 = tl.advance(0.20);
+        assert_eq!(f2.phase, TimelinePhase::Entering);
         assert!(
-            f4.morph_t > 0.005 && f4.morph_t < 0.15,
-            "clamped single step with EaseInOutQuad should lift off smoothly, got {}",
-            f4.morph_t
+            f2.morph_t > 0.30 && f2.morph_t < 0.85,
+            "clamped single step with EaseOutCubic should depart crisply without teleporting, got {}",
+            f2.morph_t
         );
 
         // Subsequent normal 16ms frames smoothly reach Open
@@ -810,7 +807,7 @@ mod tests {
             frames += 1;
         }
         assert_eq!(tl.phase(), TimelinePhase::Open);
-        assert!((10..=24).contains(&frames), "expected smooth multi-frame glide, got {frames}");
+        assert!((8..=20).contains(&frames), "expected smooth multi-frame glide, got {frames}");
     }
 
     #[test]
@@ -818,7 +815,7 @@ mod tests {
         let mut tl = MissionTimeline::new_immediate(112.0, false);
         let p = tl.advance(0.025);
         assert_eq!(p.phase, TimelinePhase::Entering);
-        assert!(p.morph_t > 0.005 && p.morph_t < 0.15, "got {}", p.morph_t);
+        assert!(p.morph_t > 0.15 && p.morph_t < 0.45, "got {}", p.morph_t);
     }
 
     #[test]
@@ -962,6 +959,59 @@ mod tests {
         let bad_base = scaled_card_rect(Rect::new(f32::NAN, f32::INFINITY, f32::NAN, -5.0), 1.2);
         assert!(bad_base.x.is_finite() && bad_base.y.is_finite());
         assert!(bad_base.w >= 1.0 && bad_base.h >= 1.0);
+    }
+
+    #[test]
+    fn enter_timeline_starts_moving_without_frozen_screenshot_hold_and_completes_promptly_on_slow_frames() {
+        let mut tl = MissionTimeline::new(112.0, false);
+
+        // f1: pre-draw layout pass consumes the single warmup hold cleanly
+        let f1 = tl.advance(0.001);
+        assert_eq!(f1.phase, TimelinePhase::Entering);
+        assert!(f1.morph_t <= 1e-4, "pre-draw f1 should stay at 0, got {}", f1.morph_t);
+
+        // f2: first presented frame must already begin gliding (no frozen screenshot hold!)
+        let f2 = tl.advance(0.012);
+        assert_eq!(f2.phase, TimelinePhase::Entering);
+        assert!(
+            f2.morph_t > 0.05 && f2.morph_t < 0.45,
+            "first presented frame must visibly begin moving, got {}",
+            f2.morph_t
+        );
+        assert!(f2.strip_alpha > 0.05, "strip must start fading in on f2, got {}", f2.strip_alpha);
+
+        // Slow 2880x1800 Retina Venus frames (115 ms each) must NOT crawl in 3.6x slow-motion
+        let f3 = tl.advance(0.115);
+        assert!(
+            f3.morph_t > 0.45,
+            "second presented frame at 115ms must make strong visible progress, got {}",
+            f3.morph_t
+        );
+
+        let mut slow_frames = 2usize; // f2, f3
+        while tl.is_animating() && slow_frames < 20 {
+            tl.advance(0.115);
+            slow_frames += 1;
+        }
+        assert_eq!(tl.phase(), TimelinePhase::Open);
+        assert!(
+            slow_frames <= 5,
+            "slow 115ms frames must finish enter within <= 5 presented frames, took {slow_frames}"
+        );
+
+        // At 60 Hz (16 ms/frame), enter animation still glides smoothly across ~15 frames (~240ms)
+        let mut tl60 = MissionTimeline::new(112.0, false);
+        tl60.advance(0.001); // pre-draw
+        let mut frames60 = 0usize;
+        while tl60.is_animating() && frames60 < 40 {
+            tl60.advance(0.016);
+            frames60 += 1;
+        }
+        assert_eq!(tl60.phase(), TimelinePhase::Open);
+        assert!(
+            (13..=17).contains(&frames60),
+            "60Hz enter should take ~15 frames (240ms), got {frames60}"
+        );
     }
 
     #[test]

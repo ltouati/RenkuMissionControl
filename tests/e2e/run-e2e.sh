@@ -72,13 +72,18 @@ case_expose_3x2_mcsw_and_mctg_toggle_ipc() {
   /boot/system/apps/StyledEdit < /dev/null > /dev/null 2>&1 &
   sleep 2
 
-  /boot/system/apps/MissionControl --keep-open --force-overlay --grid 3x2 --appearance dark --locale en \
+  RENKU_MC_TRACE=1 /boot/system/apps/MissionControl --keep-open --force-overlay --grid 3x2 --appearance dark --locale en \
     < /dev/null > /tmp/mc_3x2.log 2>&1 &
   MC_PID=$!
   e2e_wait_proc "apps/MissionControl" 15
   sleep 2.5
   e2e_screenshot mc_expose_3x2_dark
   kill -0 "$MC_PID"
+
+  # Verify enter animation progressed immediately (no frozen multi-frame screenshot hold) and reached Open
+  grep -q '\[mc-trace\] f=2 ' /tmp/mc_3x2.log
+  ! grep -q '\[mc-trace\] f=2 .*morph=0\.000' /tmp/mc_3x2.log
+  grep -q 'phase=Open' /tmp/mc_3x2.log
 
   # Route 'MCsw' workspace switch IPC into live overlay
   /boot/system/apps/MissionControl --switch-workspace right

@@ -582,25 +582,40 @@ impl MissionControlView {
             self.wallpapers_by_ws.insert(ws, wp);
         }
 
-        // Capture any newly available live previews for this workspace.
+        // Capture any newly available live previews and lazy team icons for this workspace.
         if let Some(list) = self.windows_by_ws.get(ws) {
+            let mut capture_session: Option<bridge::PreviewCaptureSession> = None;
+            let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
             for win in list {
-                let needs_preview = self
+                let (needs_preview, needs_icon) = self
                     .visuals
                     .get(&win.token)
-                    .is_none_or(|v| v.preview.is_none());
-                if needs_preview
-                    && let Some(cap) =
-                        bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
-                    && let Some(entry) = self.visuals.get_mut(&win.token)
-                {
-                    let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
-                    if let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra) {
-                        entry.preview_w = cap.width as f32;
-                        entry.preview_h = cap.height as f32;
-                        entry.preview_hash = hash;
-                        if let Some(old_img) = entry.preview.replace(img) {
-                            let _ = window.drop_image(old_img);
+                    .map(|v| (v.preview.is_none(), v.icon.is_none()))
+                    .unwrap_or((false, false));
+                if needs_icon && let Some(entry) = self.visuals.get_mut(&win.token) {
+                    entry.icon = team_icons
+                        .entry(win.team)
+                        .or_insert_with(|| {
+                            bridge::load_team_icon_bgra(win.team, 24)
+                                .and_then(|bytes| bgra_to_render_image(24, 24, bytes))
+                        })
+                        .clone();
+                }
+                if needs_preview {
+                    let sess = capture_session.get_or_insert_with(|| {
+                        bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H)
+                    });
+                    if let Some(cap) = sess.capture(win.token)
+                        && let Some(entry) = self.visuals.get_mut(&win.token)
+                    {
+                        let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                        if let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra) {
+                            entry.preview_w = cap.width as f32;
+                            entry.preview_h = cap.height as f32;
+                            entry.preview_hash = hash;
+                            if let Some(old_img) = entry.preview.replace(img) {
+                                let _ = window.drop_image(old_img);
+                            }
                         }
                     }
                 }
@@ -1745,6 +1760,109 @@ mod tests {
                 assert_eq!(v.visuals[&99].info.workspaces, 1 << 3);
             });
         });
+    }
+
+    #[test]
+    fn enter_animation_never_flashes_white_and_progresses_immediately() {
+        use gpui::{
+            AppContext, Application, Bounds, Platform, WindowBounds, WindowOptions, point, px, size,
+        };
+
+        let w1 = make_window(10, 1 << 0, Rect::new(120.0, 160.0, 520.0, 360.0), true, "Terminal");
+        let snapshot = make_snapshot(WorkspaceGrid::new(3, 1), 0, vec![vec![w1], vec![], vec![]]);
+
+        let plat = gpui_renku::RenkuPlatform::new_headless_software(4);
+        let plat_for_run = plat.clone();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished_cb = finished.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let plat_for_view = plat_for_run.clone();
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::dark();
+                    let catalog = Catalog::for_locale("en");
+                    let cfg = MissionControlConfig {
+                        platform: plat_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: false,
+                        initial_workspace: None,
+                    };
+                    cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open_task
+                    .await
+                    .expect("headless MissionControl window must open");
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+
+                // f1: pre-draw layout render (morph == 0.0, no white flash)
+                draw(cx);
+                let corner1 = plat_for_run
+                    .primary_window_state()
+                    .unwrap()
+                    .lock()
+                    .last_corner_bgra;
+                assert!(
+                    !(corner1[0] > 200 && corner1[1] > 200 && corner1[2] > 200),
+                    "Frame 1 corner must never flash white/light-grey, got {corner1:?}"
+                );
+
+                // f2: first presented frame after 16ms must already start gliding (never frozen at 0)
+                let _ = handle.update(cx, |v, _, _| {
+                    v.last_frame_at = Instant::now() - Duration::from_millis(16);
+                });
+                draw(cx);
+                let (morph2, phase2) = handle
+                    .update(cx, |v, _, _| (v.pose.morph_t, v.pose.phase))
+                    .unwrap();
+                assert_eq!(phase2, TimelinePhase::Entering);
+                assert!(
+                    morph2 > 0.05,
+                    "first presented frame must already begin moving, got morph={morph2}"
+                );
+
+                // Subsequent 100ms frames must reach Open promptly (<= 4 more frames)
+                let mut extra = 0usize;
+                while extra < 6 {
+                    let done = handle
+                        .update(cx, |v, _, _| v.pose.phase == TimelinePhase::Open)
+                        .unwrap();
+                    if done {
+                        break;
+                    }
+                    let _ = handle.update(cx, |v, _, _| {
+                        v.last_frame_at = Instant::now() - Duration::from_millis(100);
+                    });
+                    draw(cx);
+                    extra += 1;
+                }
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.pose.phase).unwrap(),
+                    TimelinePhase::Open
+                );
+                assert!(
+                    extra <= 4,
+                    "enter animation must settle promptly on slow frames, took {extra} extra frames"
+                );
+
+                finished_cb.set(true);
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+        assert!(finished.get(), "headless enter-animation test did not run");
     }
 }
 

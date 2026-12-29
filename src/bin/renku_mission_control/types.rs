@@ -190,6 +190,9 @@ pub fn capture_initial_snapshot(
     let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
     let mut visuals: HashMap<i32, WindowVisual> = HashMap::new();
     let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
+    // Reuse a single offscreen BBitmap session across all initial active-workspace
+    // captures instead of allocating & registering a new kernel area per window.
+    let mut capture_session = bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H);
 
     for ws in 0..workspace_count {
         let list = if ws < live_grid.total() {
@@ -197,24 +200,31 @@ pub fn capture_initial_snapshot(
         } else {
             Vec::new()
         };
+        let is_active_ws = ws == active_workspace;
         for win in &list {
             if visuals.contains_key(&win.token) {
                 continue;
             }
-            let icon = team_icons
-                .entry(win.team)
-                .or_insert_with(|| {
-                    bridge::load_team_icon_bgra(win.team, 24)
-                        .and_then(|bytes| bgra_to_render_image(24, 24, bytes))
-                })
-                .clone();
+            // Load team icons eagerly only for the active workspace so off-workspace
+            // apps never stall launch on BRoster/BFS icon reads; other workspaces
+            // populate previews and icons lazily in finish_workspace_switch().
+            let icon = if is_active_ws {
+                team_icons
+                    .entry(win.team)
+                    .or_insert_with(|| {
+                        bridge::load_team_icon_bgra(win.team, 24)
+                            .and_then(|bytes| bgra_to_render_image(24, 24, bytes))
+                    })
+                    .clone()
+            } else {
+                None
+            };
 
             // Eagerly capture live previews only for the active workspace so
             // launch stays instant and Frame-1 atlas uploads remain minimal;
             // other workspaces capture lazily on switch_workspace().
-            let (preview, pw, ph, preview_hash) = if ws == active_workspace
-                && let Some(cap) =
-                    bridge::capture_window_preview(win.token, PREVIEW_MAX_W, PREVIEW_MAX_H)
+            let (preview, pw, ph, preview_hash) = if is_active_ws
+                && let Some(cap) = capture_session.capture(win.token)
             {
                 let w = cap.width as f32;
                 let h = cap.height as f32;
