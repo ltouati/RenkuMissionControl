@@ -32,15 +32,15 @@ case_keyboard_window_snapping() {
 
   /boot/system/apps/MissionControl --snap left
   sleep 0.8
-  F_LEFT="$(hey -o Terminal get Frame of Window 0 2>/dev/null || true)"
+  F_LEFT="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect || true)"
   echo "Frame after --snap left: $F_LEFT"
   e2e_screenshot mc_snap_left
 
   /boot/system/apps/MissionControl --snap right
   sleep 0.8
-  F_RIGHT="$(hey -o Terminal get Frame of Window 0 2>/dev/null || true)"
+  F_RIGHT="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect || true)"
   echo "Frame after --snap right: $F_RIGHT"
-  [ -n "$F_LEFT" ] && [ -n "$F_RIGHT" ] && test "$F_LEFT" != "$F_RIGHT"
+  test -n "$F_LEFT" && test -n "$F_RIGHT" && test "$F_LEFT" != "$F_RIGHT"
   e2e_screenshot mc_snap_right
 
   /boot/system/apps/MissionControl --snap maximize
