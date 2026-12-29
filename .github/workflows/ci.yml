@@ -50,7 +50,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --target x86_64-unknown-linux-gnu
+        uses: ltouati/renku-gpui/.github/actions/rust-test-summary@main
+        with:
+          command: cargo test --target x86_64-unknown-linux-gnu
+          title: Rust Tests (RenkuMissionControl)
 
       - name: Run Clippy (-D warnings)
         run: cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
@@ -210,6 +213,8 @@ jobs:
   qemu-e2e:
     name: QEMU E2E (RenkuOS renku-reverse-venus)
     needs: package-renku-x86_64
+    permissions:
+      contents: write
     uses: ltouati/renku-gpui/.github/workflows/qemu-e2e.yml@main
     with:
       hpkg_artifact: renku-mission-control-x86_64-hpkg
