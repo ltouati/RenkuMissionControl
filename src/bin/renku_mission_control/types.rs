@@ -166,6 +166,37 @@ pub struct InitialSnapshot {
     pub deskbar: Option<(Arc<RenderImage>, Rect)>,
 }
 
+pub fn capture_daemon_warmup_snapshot(
+    grid_override: Option<WorkspaceGrid>,
+    initial_workspace: Option<usize>,
+) -> InitialSnapshot {
+    let metrics = bridge::query_desktop_metrics();
+    let (live_grid, live_active) = bridge::workspace_layout();
+    let grid = grid_override.unwrap_or(live_grid);
+    let workspace_count = grid.total();
+    let active_workspace = initial_workspace
+        .filter(|&w| w < workspace_count)
+        .unwrap_or_else(|| live_active.min(workspace_count.saturating_sub(1)));
+
+    // Pre-cache the Desktop wallpaper once while starting hidden so the very
+    // first F3 press opens with zero 5.18M-pixel CPU downscale, while leaving
+    // keep_window_previews(false) during standby.
+    let wallpaper = bridge::capture_special_window(false, 1280, 800)
+        .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
+    let deskbar = bridge::capture_special_window(true, 1280, 120)
+        .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+
+    InitialSnapshot {
+        metrics,
+        grid,
+        active_workspace,
+        windows_by_ws: vec![Vec::new(); workspace_count],
+        visuals: HashMap::new(),
+        wallpaper,
+        deskbar,
+    }
+}
+
 pub fn capture_initial_snapshot(
     grid_override: Option<WorkspaceGrid>,
     initial_workspace: Option<usize>,
@@ -278,6 +309,9 @@ pub struct MissionControlConfig {
     pub force_dark: Option<bool>,
     pub reduce_motion: bool,
     pub initial_workspace: Option<usize>,
+    pub grid_override: Option<WorkspaceGrid>,
+    pub resident_mode: bool,
+    pub start_hidden: bool,
 }
 
 pub fn reanchor_deskbar_for_screen(

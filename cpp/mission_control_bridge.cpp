@@ -192,12 +192,32 @@ typedef status_t (*BounceWorkspaceEdgeFn)(int32, int32);
 
 static const uint32 kMsgSwitchWorkspace = 'MCsw';
 static const uint32 kMsgToggleDismiss = 'MCtg';
+static const uint32 kMsgQuitDaemon = 'MCqt';
 static const uint32 kMsgSetDeskbarSlideHidden = 'RShd';
+typedef void (*McIpcWakeupFn)(void* user_data);
 static std::mutex gIpcMutex;
 static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
 static std::atomic<bool> gPendingDismiss{false};
+static std::atomic<bool> gPendingQuit{false};
+static std::atomic<bool> gOverlayVisible{true};
+static McIpcWakeupFn gIpcWakeupFn = nullptr;
+static void* gIpcWakeupData = nullptr;
 static BMessageFilter* gIpcFilter = nullptr;
 static std::atomic<uint64_t> gShortcutTmpSeq{1};
+
+static void
+notify_ipc_wakeup()
+{
+	McIpcWakeupFn fn = nullptr;
+	void* data = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		fn = gIpcWakeupFn;
+		data = gIpcWakeupData;
+	}
+	if (fn != nullptr)
+		fn(data);
+}
 
 class MissionControlIpcFilter : public BMessageFilter {
 public:
@@ -210,19 +230,34 @@ public:
 	filter_result Filter(BMessage* message, BHandler** /*target*/) override
 	{
 		if (message != nullptr && message->what == kMsgSwitchWorkspace) {
-			int32 dx = 0;
-			int32 dy = 0;
-			message->FindInt32("dx", &dx);
-			message->FindInt32("dy", &dy);
-			if (dx != 0 || dy != 0) {
-				std::lock_guard<std::mutex> lock(gIpcMutex);
-				if (gPendingSwitches.size() < 8)
-					gPendingSwitches.emplace_back(dx, dy);
+			bool visible = gOverlayVisible.load(std::memory_order_acquire);
+			if (visible) {
+				int32 dx = 0;
+				int32 dy = 0;
+				message->FindInt32("dx", &dx);
+				message->FindInt32("dy", &dy);
+				if (dx != 0 || dy != 0) {
+					std::lock_guard<std::mutex> lock(gIpcMutex);
+					if (gPendingSwitches.size() < 8)
+						gPendingSwitches.emplace_back(dx, dy);
+				}
+				notify_ipc_wakeup();
+			}
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddBool("handled", visible);
+				message->SendReply(&reply);
 			}
 			return B_SKIP_MESSAGE;
 		}
 		if (message != nullptr && message->what == kMsgToggleDismiss) {
 			gPendingDismiss.store(true, std::memory_order_release);
+			notify_ipc_wakeup();
+			return B_SKIP_MESSAGE;
+		}
+		if (message != nullptr && message->what == kMsgQuitDaemon) {
+			gPendingQuit.store(true, std::memory_order_release);
+			notify_ipc_wakeup();
 			return B_SKIP_MESSAGE;
 		}
 		return B_DISPATCH_MESSAGE;
@@ -1033,6 +1068,11 @@ renku_mc_install_ipc_filter(void)
 void
 renku_mc_uninstall_ipc_filter(void)
 {
+	{
+		std::lock_guard<std::mutex> lock(gIpcMutex);
+		gIpcWakeupFn = nullptr;
+		gIpcWakeupData = nullptr;
+	}
 	if (be_app == nullptr)
 		return;
 	if (!be_app->Lock())
@@ -1048,6 +1088,20 @@ renku_mc_uninstall_ipc_filter(void)
 	}
 	be_app->Unlock();
 	delete toDelete;
+}
+
+void
+renku_mc_set_overlay_visible(uint8_t visible)
+{
+	gOverlayVisible.store(visible != 0, std::memory_order_release);
+}
+
+void
+renku_mc_set_ipc_wakeup(McIpcWakeupFn cb, void* user_data)
+{
+	std::lock_guard<std::mutex> lock(gIpcMutex);
+	gIpcWakeupFn = cb;
+	gIpcWakeupData = user_data;
 }
 
 int32_t
@@ -1072,6 +1126,12 @@ renku_mc_poll_dismiss(void)
 }
 
 int32_t
+renku_mc_poll_quit(void)
+{
+	return gPendingQuit.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
+}
+
+int32_t
 renku_mc_is_team_mission_control(int32_t team)
 {
 	if (team <= 10 || be_roster == nullptr)
@@ -1082,12 +1142,12 @@ renku_mc_is_team_mission_control(int32_t team)
 	return std::strcmp(info.signature, "application/x-vnd.RenkuOS-MissionControl") == 0 ? 1 : 0;
 }
 
-int32_t
-renku_mc_send_dismiss_to_running(int32_t team_hint)
+static int32_t
+send_simple_ipc_to_running(uint32 what, int32_t team_hint)
 {
-	// Do NOT construct a temporary ScopedBApp here: if dismissal fails and
-	// main() falls through to RenkuPlatform::new(), Haiku forbids creating a
-	// second BApplication in the same process. be_roster + fire-and-forget
+	// Do NOT construct a temporary ScopedBApp here: if IPC fails and main()
+	// falls through to RenkuPlatform::new(), Haiku forbids creating a second
+	// BApplication in the same process. be_roster + fire-and-forget
 	// BMessenger::SendMessage work without a BApplication.
 	if (be_roster == nullptr)
 		return 0;
@@ -1101,7 +1161,7 @@ renku_mc_send_dismiss_to_running(int32_t team_hint)
 		&& renku_mc_is_team_mission_control(team_hint) != 0) {
 		BMessenger target(nullptr, static_cast<team_id>(team_hint));
 		if (target.IsValid()) {
-			BMessage msg(kMsgToggleDismiss);
+			BMessage msg(what);
 			if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
 				return 1;
 		}
@@ -1117,7 +1177,7 @@ renku_mc_send_dismiss_to_running(int32_t team_hint)
 		BMessenger target(nullptr, targetTeam);
 		if (!target.IsValid())
 			continue;
-		BMessage msg(kMsgToggleDismiss);
+		BMessage msg(what);
 		if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
 			return 1;
 	}
@@ -1125,10 +1185,22 @@ renku_mc_send_dismiss_to_running(int32_t team_hint)
 }
 
 int32_t
+renku_mc_send_dismiss_to_running(int32_t team_hint)
+{
+	return send_simple_ipc_to_running(kMsgToggleDismiss, team_hint);
+}
+
+int32_t
+renku_mc_send_quit_to_running(int32_t team_hint)
+{
+	return send_simple_ipc_to_running(kMsgQuitDaemon, team_hint);
+}
+
+int32_t
 renku_mc_send_workspace_switch_to_running(int32_t dx, int32_t dy)
 {
-	// Do NOT construct a temporary ScopedBApp here: if no running Exposé is
-	// found, run_native_workspace_slide() constructs the single process BApplication.
+	// Do NOT construct a temporary ScopedBApp here: if no visible Exposé is
+	// active, run_native_workspace_slide() constructs the single process BApplication.
 	if (be_roster == nullptr)
 		return 0;
 
@@ -1150,7 +1222,10 @@ renku_mc_send_workspace_switch_to_running(int32_t dx, int32_t dy)
 		BMessage msg(kMsgSwitchWorkspace);
 		msg.AddInt32("dx", dx);
 		msg.AddInt32("dy", dy);
-		if (target.SendMessage(&msg, static_cast<BHandler*>(nullptr), 250000) == B_OK)
+		BMessage reply;
+		status_t st = target.SendMessage(&msg, &reply, 250000, 250000);
+		bool handled = false;
+		if (st == B_OK && reply.FindBool("handled", &handled) == B_OK && handled)
 			return 1;
 	}
 	return 0;

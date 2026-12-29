@@ -38,6 +38,13 @@ use std::time::{Duration, Instant};
 pub struct MissionControlView {
     pub platform: std::rc::Rc<gpui_renku::RenkuPlatform>,
     pub palette: Palette,
+    pub force_dark: Option<bool>,
+    pub grid_override: Option<WorkspaceGrid>,
+    pub resident_mode: bool,
+    pub is_hidden: bool,
+    pub live_pump_gen: u64,
+    pub capture_session: bridge::PreviewCaptureSession,
+    pub team_icon_cache: HashMap<i32, Option<Arc<RenderImage>>>,
     pub catalog: Catalog,
     pub metrics: DesktopMetrics,
     pub grid: WorkspaceGrid,
@@ -122,7 +129,11 @@ impl MissionControlView {
             active_workspace,
             &[],
         );
-        let timeline = MissionTimeline::new(initial_strip.strip_rect.h, config.reduce_motion);
+        let timeline = if config.start_hidden {
+            MissionTimeline::new_immediate(initial_strip.strip_rect.h, true)
+        } else {
+            MissionTimeline::new(initial_strip.strip_rect.h, config.reduce_motion)
+        };
         let pose = timeline.current_pose();
         let now = Instant::now();
         let trace_enabled = std::env::var("RENKU_MC_TRACE")
@@ -134,10 +145,25 @@ impl MissionControlView {
         }
         let mut bg_rgb_by_ws = HashMap::new();
         bg_rgb_by_ws.insert(active_workspace, snapshot.metrics.desktop_bg_rgb);
+        let mut team_icon_cache: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
+        for vis in snapshot.visuals.values() {
+            if vis.icon.is_some() {
+                team_icon_cache
+                    .entry(vis.info.team)
+                    .or_insert_with(|| vis.icon.clone());
+            }
+        }
 
         let mut view = Self {
             platform: config.platform,
             palette,
+            force_dark: config.force_dark,
+            grid_override: config.grid_override,
+            resident_mode: config.resident_mode,
+            is_hidden: config.start_hidden,
+            live_pump_gen: 0,
+            capture_session: bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H),
+            team_icon_cache,
             catalog,
             metrics: snapshot.metrics,
             grid: snapshot.grid,
@@ -183,49 +209,63 @@ impl MissionControlView {
             view.selected_idx = active_pos.or(Some(0));
         }
 
-        // Install native IPC filter so Ctrl+Left/Right, 4-finger trackpad swipes,
-        // and F3 / Ctrl+Up toggle-close animate cleanly with zero flash.
+        // Install 0-Hz event-driven native IPC filter so F3 / Ctrl+Up toggle
+        // open/close instantaneously and Ctrl+Left/Right routes into Exposé
+        // only when visible (falling through to native slide while hidden).
+        bridge::set_overlay_visible_ipc(!config.start_hidden);
         bridge::install_ipc_filter();
         cx.spawn_in(window, async move |this, cx| {
-            let mut poll_ms = 50u64;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(poll_ms))
-                    .await;
-                let alive = this.update(cx, |view, _| {
-                    poll_ms = if view.timeline.is_animating() || view.slide.is_some() {
-                        16
-                    } else {
-                        50
-                    };
-                });
-                if alive.is_err() {
-                    break;
-                }
-                if bridge::poll_dismiss_ipc() {
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        view.begin_exit(None, window, cx);
+                if bridge::poll_quit_ipc() {
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.shutdown_native_resources();
+                        cx.quit();
                     });
                     break;
                 }
-                let Some((dx, dy)) = bridge::poll_workspace_switch_ipc() else {
-                    continue;
-                };
-                let Some(dir) = SwitchDirection::from_delta(dx, dy) else {
-                    continue;
-                };
-                let res = this.update_in(cx, |view, window, cx| {
-                    view.step_workspace_dir(dir, window, cx);
-                });
-                if res.is_err() {
+                if bridge::poll_dismiss_ipc() {
+                    let res = this.update_in(cx, |view, window, cx| {
+                        view.handle_toggle_ipc(window, cx);
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                while let Some((dx, dy)) = bridge::poll_workspace_switch_ipc() {
+                    let Some(dir) = SwitchDirection::from_delta(dx, dy) else {
+                        continue;
+                    };
+                    let res = this.update_in(cx, |view, window, cx| {
+                        if !view.is_hidden {
+                            view.step_workspace_dir(dir, window, cx);
+                        }
+                    });
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                let alive = this.update(cx, |view, _| !view.native_cleaned_up);
+                if !matches!(alive, Ok(true)) {
                     break;
                 }
+                bridge::wait_for_ipc_event().await;
             }
         })
         .detach();
 
+        if !config.start_hidden {
+            view.spawn_live_refresh_pump(window, cx);
+        }
+
+        view
+    }
+
+    pub fn spawn_live_refresh_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_pump_gen = self.live_pump_gen.wrapping_add(1);
+        let my_gen = self.live_pump_gen;
         // Live background preview refresh pump: drives `view.live_worker` via
-        // bounded channels (zero `Arc<AtomicBool>`, synchronous join on quit).
+        // bounded channels while visible, and terminates immediately on hide
+        // so resident standby consumes literal 0 Hz CPU.
         cx.spawn_in(window, async move |this, cx| {
             let mut schedule = LiveRefreshSchedule::new();
             loop {
@@ -234,7 +274,11 @@ impl MissionControlView {
                 let mut stop = false;
 
                 let step_res = this.update_in(cx, |view, window, cx| {
-                    if view.dismiss_dispatched || view.native_cleaned_up {
+                    if view.dismiss_dispatched
+                        || view.native_cleaned_up
+                        || view.is_hidden
+                        || view.live_pump_gen != my_gen
+                    {
                         stop = true;
                         return;
                     }
@@ -316,8 +360,202 @@ impl MissionControlView {
             }
         })
         .detach();
+    }
 
-        view
+    pub fn handle_toggle_ipc(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_hidden {
+            self.reopen_from_hidden(window, cx);
+        } else if !matches!(
+            self.timeline.phase(),
+            TimelinePhase::Exiting { .. } | TimelinePhase::Dismissed { .. }
+        ) {
+            self.begin_exit(None, window, cx);
+        }
+    }
+
+    pub fn enter_hidden_standby(&mut self, window: &mut Window) {
+        self.is_hidden = true;
+        self.dismiss_dispatched = false;
+        self.drag = None;
+        self.slide = None;
+        self.added_ws.clear();
+        self.pending_switch_ws = None;
+        self.hovered_token = None;
+        self.hovered_ws = None;
+        self.live_pump_gen = self.live_pump_gen.wrapping_add(1);
+        bridge::set_overlay_visible_ipc(false);
+        bridge::keep_window_previews(false);
+        self.platform.set_window_visible(window.window_handle(), false);
+    }
+
+    pub fn reopen_from_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t_wake = Instant::now();
+        let theme = HaikuTheme::from_system();
+        self.palette = Palette::from_theme(&theme, self.force_dark);
+
+        let prev_screen = self.metrics.screen;
+        let updated_metrics = bridge::query_desktop_metrics();
+        let screen_changed = (updated_metrics.screen.w - prev_screen.w).abs() >= 1.0
+            || (updated_metrics.screen.h - prev_screen.h).abs() >= 1.0;
+        if screen_changed {
+            for (_, wp) in self.wallpapers_by_ws.drain() {
+                self.stale_images.push(wp);
+            }
+            if let Some((db_img, _)) = self.deskbar.take() {
+                self.stale_images.push(db_img);
+            }
+            self.apply_screen_resize_if_needed(prev_screen, updated_metrics, window);
+        } else {
+            self.metrics = updated_metrics;
+        }
+
+        let (live_grid, live_active) = bridge::workspace_layout();
+        self.grid = self.grid_override.unwrap_or(live_grid);
+        let workspace_count = self.grid.total();
+        self.active_workspace = live_active.min(workspace_count.saturating_sub(1));
+
+        bridge::keep_window_previews(true);
+
+        // Reuse the cached wallpaper for this workspace in 0 ms (avoiding the
+        // 5.18M-pixel CPU downscale on every F3 press); capture only if absent
+        // or if the workspace solid background color changed.
+        let prev_bg = self.bg_rgb_by_ws.insert(
+            self.active_workspace,
+            self.metrics.desktop_bg_rgb,
+        );
+        let bg_changed = prev_bg.is_some_and(|old| old != self.metrics.desktop_bg_rgb);
+        if (bg_changed || !self.wallpapers_by_ws.contains_key(&self.active_workspace))
+            && let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+                .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+            && let Some(old_wp) = self.wallpapers_by_ws.insert(self.active_workspace, wp)
+        {
+            self.stale_images.push(old_wp);
+        }
+        if self.deskbar.is_none()
+            && let Some((db_img, db_rect)) = bridge::capture_special_window(true, 1280, 120)
+                .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)))
+        {
+            self.deskbar = Some((db_img, db_rect));
+        }
+
+        // Refresh window list and capture active-workspace previews via our
+        // persistent `PreviewCaptureSession` (zero per-window BBitmap allocs).
+        let mut old_visuals = std::mem::take(&mut self.visuals);
+        let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
+        for ws in 0..workspace_count {
+            let list = if ws < live_grid.total() {
+                bridge::list_windows(ws as i32)
+            } else {
+                Vec::new()
+            };
+            let is_active_ws = ws == self.active_workspace;
+            for win in &list {
+                if self.visuals.contains_key(&win.token) {
+                    continue;
+                }
+                let prev = old_visuals.remove(&win.token);
+                let icon = if is_active_ws {
+                    self.team_icon_cache
+                        .entry(win.team)
+                        .or_insert_with(|| {
+                            bridge::load_team_icon_bgra(win.team, 24)
+                                .and_then(|bytes| bgra_to_render_image(24, 24, bytes))
+                        })
+                        .clone()
+                } else {
+                    prev.as_ref().and_then(|v| v.icon.clone())
+                };
+
+                let (preview, pw, ph, preview_hash) = if is_active_ws
+                    && let Some(cap) = self.capture_session.capture(win.token)
+                {
+                    let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                    if prev
+                        .as_ref()
+                        .is_some_and(|v| v.preview_hash == hash && v.preview.is_some())
+                    {
+                        let prev_vis = prev.expect("checked Some above");
+                        (prev_vis.preview, prev_vis.preview_w, prev_vis.preview_h, hash)
+                    } else {
+                        if let Some(old_img) = prev.and_then(|v| v.preview) {
+                            self.stale_images.push(old_img);
+                        }
+                        let w = cap.width as f32;
+                        let h = cap.height as f32;
+                        (bgra_to_render_image(cap.width, cap.height, cap.bgra), w, h, hash)
+                    }
+                } else if let Some(prev_vis) = prev {
+                    (prev_vis.preview, prev_vis.preview_w, prev_vis.preview_h, prev_vis.preview_hash)
+                } else {
+                    (None, win.frame.w.max(240.0), win.frame.h.max(160.0), 0)
+                };
+
+                self.visuals.insert(
+                    win.token,
+                    WindowVisual {
+                        info: win.clone(),
+                        preview,
+                        preview_w: pw,
+                        preview_h: ph,
+                        preview_hash,
+                        icon,
+                    },
+                );
+            }
+            windows_by_ws.push(list);
+        }
+        // Release atlas tiles for any windows that closed while hidden.
+        for (_, stale) in old_visuals {
+            if let Some(img) = stale.preview {
+                self.stale_images.push(img);
+            }
+        }
+        self.windows_by_ws = windows_by_ws;
+
+        self.recompute_layouts();
+        self.selected_idx = if self.slots.is_empty() {
+            None
+        } else {
+            self.slots
+                .iter()
+                .position(|s| {
+                    self.visuals
+                        .get(&s.token)
+                        .is_some_and(|v| v.info.is_active)
+                })
+                .or(Some(0))
+        };
+        self.hovered_token = None;
+        self.hovered_ws = None;
+        self.drag = None;
+        self.slide = None;
+        self.added_ws.clear();
+        self.dismiss_dispatched = false;
+        self.is_hidden = false;
+
+        // GPU, shaders, and window are already warm — start gliding on Frame 1
+        // with zero warmup hold!
+        self.timeline =
+            MissionTimeline::new_immediate(self.strip_layout.strip_rect.h, self.reduce_motion);
+        self.pose = self.timeline.current_pose();
+        self.started_at = t_wake;
+        self.last_frame_at = Instant::now() - Duration::from_millis(16);
+        self.trace_frame = 0;
+
+        bridge::set_overlay_visible_ipc(true);
+        self.platform.set_window_visible(window.window_handle(), true);
+        self.spawn_live_refresh_pump(window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+
+        if self.trace_enabled {
+            eprintln!(
+                "[mc-trace] resident-wake ready in {:.1}ms (cached_wp={} wins={})",
+                t_wake.elapsed().as_secs_f64() * 1000.0,
+                self.wallpapers_by_ws.contains_key(&self.active_workspace),
+                self.slots.len(),
+            );
+        }
     }
 
     fn recompute_layouts(&mut self) {
@@ -375,7 +613,7 @@ impl MissionControlView {
         }
     }
 
-    pub fn begin_exit(&mut self, focus_token: Option<i32>, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn begin_exit(&mut self, focus_token: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
         self.added_ws.clear();
         self.switch_gen = self.switch_gen.wrapping_add(1);
@@ -391,22 +629,26 @@ impl MissionControlView {
         self.last_frame_at = Instant::now();
         if self.reduce_motion {
             self.pose = self.timeline.advance(0.0);
-            self.finish_dismiss_if_ready(cx);
+            self.finish_dismiss_if_ready(window, cx);
         }
         cx.notify();
     }
 
-    pub fn finish_dismiss_if_ready(&mut self, cx: &mut Context<Self>) {
+    pub fn finish_dismiss_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dismiss_dispatched {
             return;
         }
         if let TimelinePhase::Dismissed { focus_token } = self.pose.phase {
-            self.dismiss_dispatched = true;
             if let Some(tok) = focus_token {
                 bridge::focus_window(tok, self.active_workspace);
             }
-            self.shutdown_native_resources();
-            cx.quit();
+            if self.resident_mode {
+                self.enter_hidden_standby(window);
+            } else {
+                self.dismiss_dispatched = true;
+                self.shutdown_native_resources();
+                cx.quit();
+            }
         }
     }
 
@@ -584,8 +826,6 @@ impl MissionControlView {
 
         // Capture any newly available live previews and lazy team icons for this workspace.
         if let Some(list) = self.windows_by_ws.get(ws) {
-            let mut capture_session: Option<bridge::PreviewCaptureSession> = None;
-            let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
             for win in list {
                 let (needs_preview, needs_icon) = self
                     .visuals
@@ -593,7 +833,8 @@ impl MissionControlView {
                     .map(|v| (v.preview.is_none(), v.icon.is_none()))
                     .unwrap_or((false, false));
                 if needs_icon && let Some(entry) = self.visuals.get_mut(&win.token) {
-                    entry.icon = team_icons
+                    entry.icon = self
+                        .team_icon_cache
                         .entry(win.team)
                         .or_insert_with(|| {
                             bridge::load_team_icon_bgra(win.team, 24)
@@ -601,21 +842,17 @@ impl MissionControlView {
                         })
                         .clone();
                 }
-                if needs_preview {
-                    let sess = capture_session.get_or_insert_with(|| {
-                        bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H)
-                    });
-                    if let Some(cap) = sess.capture(win.token)
-                        && let Some(entry) = self.visuals.get_mut(&win.token)
-                    {
-                        let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
-                        if let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra) {
-                            entry.preview_w = cap.width as f32;
-                            entry.preview_h = cap.height as f32;
-                            entry.preview_hash = hash;
-                            if let Some(old_img) = entry.preview.replace(img) {
-                                let _ = window.drop_image(old_img);
-                            }
+                if needs_preview
+                    && let Some(cap) = self.capture_session.capture(win.token)
+                    && let Some(entry) = self.visuals.get_mut(&win.token)
+                {
+                    let hash = sampled_bgra_hash(cap.width, cap.height, &cap.bgra);
+                    if let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra) {
+                        entry.preview_w = cap.width as f32;
+                        entry.preview_h = cap.height as f32;
+                        entry.preview_hash = hash;
+                        if let Some(old_img) = entry.preview.replace(img) {
+                            let _ = window.drop_image(old_img);
                         }
                     }
                 }
@@ -1225,6 +1462,9 @@ mod tests {
                         force_dark: Some(true),
                         reduce_motion: false,
                         initial_workspace: None,
+                        grid_override: None,
+                        resident_mode: false,
+                        start_hidden: false,
                     };
                     cx.new(|cx| {
                         let mut view =
@@ -1776,8 +2016,9 @@ mod tests {
         let finished = std::rc::Rc::new(std::cell::Cell::new(false));
         let finished_cb = finished.clone();
 
+        let screen = snapshot.metrics.screen;
         Application::with_platform(plat).run(move |cx| {
-            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
             let plat_for_view = plat_for_run.clone();
             let open_task = cx.open_window(
                 WindowOptions {
@@ -1792,6 +2033,9 @@ mod tests {
                         force_dark: Some(true),
                         reduce_motion: false,
                         initial_workspace: None,
+                        grid_override: None,
+                        resident_mode: false,
+                        start_hidden: false,
                     };
                     cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
                 },
@@ -1863,6 +2107,99 @@ mod tests {
             .detach();
         });
         assert!(finished.get(), "headless enter-animation test did not run");
+    }
+
+    #[test]
+    fn resident_mode_hides_on_dismiss_preserves_cached_wallpaper_and_reopens_cleanly() {
+        use gpui::{
+            AppContext, Application, Bounds, Platform, WindowBounds, WindowOptions, point, px, size,
+        };
+
+        let w1 = make_window(10, 1 << 0, Rect::new(120.0, 160.0, 520.0, 360.0), true, "Terminal");
+        let mut snapshot = make_snapshot(WorkspaceGrid::new(3, 1), 0, vec![vec![w1], vec![], vec![]]);
+        snapshot.metrics = bridge::query_desktop_metrics();
+        snapshot.wallpaper = Some(dummy_render_image());
+
+        let plat = gpui_renku::RenkuPlatform::new_headless_software(2);
+        let plat_for_run = plat.clone();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished_cb = finished.clone();
+
+        let screen = snapshot.metrics.screen;
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
+            let plat_for_view = plat_for_run.clone();
+            let open_task = plat_for_run.open_window_with_flags(
+                gpui_renku::WindowFlags(
+                    gpui_renku::WindowFlags::BORDERLESS.0
+                        | gpui_renku::WindowFlags::START_HIDDEN.0,
+                ),
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let theme = HaikuTheme::dark();
+                    let catalog = Catalog::for_locale("en");
+                    let cfg = MissionControlConfig {
+                        platform: plat_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: false,
+                        initial_workspace: None,
+                        grid_override: Some(WorkspaceGrid::new(3, 1)),
+                        resident_mode: true,
+                        start_hidden: true,
+                    };
+                    cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.expect("resident window must open");
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!(v.is_hidden, "daemon mode must start hidden");
+                    assert!(v.wallpapers_by_ws.contains_key(&0), "initial wallpaper must be cached");
+                });
+
+                // 1. First toggle wakes resident daemon immediately with cached wallpaper
+                let _ = handle.update(cx, |v, window, cx| {
+                    v.handle_toggle_ipc(window, cx);
+                    assert!(!v.is_hidden);
+                    assert_eq!(v.timeline.phase(), TimelinePhase::Entering);
+                    assert!(v.wallpapers_by_ws.contains_key(&0), "cached wallpaper must survive wake");
+                });
+
+                // 2. Second toggle begins exit and hides (NOT quits!) while preserving cached wallpaper
+                let _ = handle.update(cx, |v, window, cx| {
+                    let gen_before = v.live_pump_gen;
+                    v.handle_toggle_ipc(window, cx);
+                    assert!(matches!(v.timeline.phase(), TimelinePhase::Exiting { .. }));
+                    for _ in 0..8 {
+                        v.pose = v.timeline.advance(0.05);
+                    }
+                    assert!(matches!(v.pose.phase, TimelinePhase::Dismissed { .. }));
+                    v.finish_dismiss_if_ready(window, cx);
+                    assert!(v.is_hidden, "resident dismiss must enter hidden standby");
+                    assert!(!v.native_cleaned_up, "resident standby must stay alive");
+                    assert_ne!(v.live_pump_gen, gen_before, "standby must stop live refresh pump");
+                    assert!(v.wallpapers_by_ws.contains_key(&0), "cached wallpaper must survive hide");
+                });
+
+                // 3. Third toggle re-opens instantaneously from warm hidden state
+                let _ = handle.update(cx, |v, window, cx| {
+                    v.handle_toggle_ipc(window, cx);
+                    assert!(!v.is_hidden);
+                    assert!(v.timeline.is_animating());
+                    assert!(v.wallpapers_by_ws.contains_key(&0));
+                    v.shutdown_native_resources();
+                });
+
+                finished_cb.set(true);
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+        assert!(finished.get(), "resident daemon lifecycle test did not run");
     }
 }
 

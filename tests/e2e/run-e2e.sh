@@ -175,9 +175,65 @@ case_empty_workspace_light_fr() {
   wait "$PID" 2>/dev/null || true
 }
 
+case_resident_daemon_instant_reopen_and_quit() {
+  /boot/system/apps/Terminal < /dev/null > /dev/null 2>&1 &
+  sleep 1.5
+
+  # 1. Start hidden resident daemon (0 Hz standby, cached wallpaper)
+  RENKU_MC_TRACE=1 /boot/system/apps/MissionControl --daemon --grid 3x1 --appearance dark --locale en \
+    < /dev/null > /tmp/mc_daemon.log 2>&1 &
+  D_PID=$!
+  e2e_wait_proc "apps/MissionControl" 15
+  sleep 1.5
+  kill -0 "$D_PID"
+
+  # 2. First toggle wakes daemon and opens Exposé with cached wallpaper
+  /boot/system/apps/MissionControl
+  sleep 1.5
+  kill -0 "$D_PID"
+  grep -q 'resident-wake ready' /tmp/mc_daemon.log
+  e2e_screenshot mc_resident_open
+
+  # 3. Second toggle dismisses Exposé into hidden standby WITHOUT exiting daemon
+  /boot/system/apps/MissionControl
+  sleep 1.5
+  kill -0 "$D_PID"
+
+  # 4. While hidden, --switch-workspace must NOT be swallowed by daemon (passes through cleanly)
+  /boot/system/apps/MissionControl --switch-workspace right --reduce-motion
+  sleep 0.4
+  /boot/system/apps/MissionControl --switch-workspace left --reduce-motion
+  sleep 0.4
+  kill -0 "$D_PID"
+
+  # 5. Third toggle re-opens instantaneously a second time
+  /boot/system/apps/MissionControl
+  sleep 1.2
+  kill -0 "$D_PID"
+  WAKE_COUNT="$(grep -c 'resident-wake ready' /tmp/mc_daemon.log || true)"
+  echo "Resident wake count: $WAKE_COUNT"
+  test "$WAKE_COUNT" -ge 2
+
+  # 6. --quit cleanly shuts down the resident daemon
+  /boot/system/apps/MissionControl --quit
+  EXITED=0
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$D_PID" 2>/dev/null; then
+      EXITED=1
+      break
+    fi
+    sleep 0.25
+  done
+  test "$EXITED" -eq 1
+  wait "$D_PID" 2>/dev/null || true
+
+  e2e_kill_app "apps/Terminal"
+}
+
 e2e_run "Symlink, --install-shortcuts (8 bindings) & negative CLI exit-2 checks" case_symlink_shortcuts_and_cli_validation
 e2e_run "Deskbar-aware window snapping (all 8 zones: left/right/quarters/maximize/center)" case_keyboard_window_snapping
 e2e_run "Live 3x2 Exposé + MCsw workspace switch IPC + MCtg animated toggle-dismiss" case_expose_3x2_mcsw_and_mctg_toggle_ipc
 e2e_run "Workspace slide mid-transition (--preview-progress 0.5) & --reduce-motion" case_standalone_workspace_slide_and_reduce_motion
 e2e_run "2x2 grid vertical workspace switching (--switch-workspace down/up IPC & standalone)" case_vertical_workspace_switch_2x2
 e2e_run "Empty workspace Exposé (Light FR)" case_empty_workspace_light_fr
+e2e_run "Resident --daemon 0 Hz standby, cached-wallpaper re-open, hidden MCsw pass-through & --quit" case_resident_daemon_instant_reopen_and_quit

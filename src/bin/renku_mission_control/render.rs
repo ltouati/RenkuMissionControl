@@ -995,7 +995,7 @@ impl Render for MissionControlView {
         self.sync_viewport_size(window);
 
         // Advance keyframe enter/exit morph timeline on every animation frame.
-        if self.timeline.is_animating() {
+        if !self.is_hidden && self.timeline.is_animating() {
             let now = Instant::now();
             let dt = now.duration_since(self.last_frame_at).as_secs_f32();
             self.last_frame_at = now;
@@ -1015,7 +1015,7 @@ impl Render for MissionControlView {
             if self.timeline.is_animating() {
                 window.request_animation_frame();
             } else {
-                self.finish_dismiss_if_ready(cx);
+                self.finish_dismiss_if_ready(window, cx);
             }
         }
 

@@ -193,10 +193,17 @@ mod ffi {
         ) -> i32;
         pub fn renku_mc_install_ipc_filter() -> i32;
         pub fn renku_mc_uninstall_ipc_filter();
+        pub fn renku_mc_set_overlay_visible(visible: u8);
+        pub fn renku_mc_set_ipc_wakeup(
+            cb: Option<extern "C" fn(*mut std::ffi::c_void)>,
+            user_data: *mut std::ffi::c_void,
+        );
         pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
         pub fn renku_mc_poll_dismiss() -> i32;
+        pub fn renku_mc_poll_quit() -> i32;
         pub fn renku_mc_is_team_mission_control(team: i32) -> i32;
         pub fn renku_mc_send_dismiss_to_running(team_hint: i32) -> i32;
+        pub fn renku_mc_send_quit_to_running(team_hint: i32) -> i32;
         pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
         pub fn renku_mc_has_native_workspace_transition() -> i32;
         pub fn renku_mc_bounce_workspace_edge(dx: i32, dy: i32) -> i32;
@@ -844,11 +851,70 @@ pub fn install_global_shortcut(
     }
 }
 
+static IPC_WAKER: std::sync::Mutex<Option<std::task::Waker>> = std::sync::Mutex::new(None);
+static IPC_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn notify_ipc_event_for_wakeup() {
+    IPC_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    let waker = IPC_WAKER.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+#[cfg(target_os = "haiku")]
+extern "C" fn ipc_wakeup_trampoline(_user_data: *mut std::ffi::c_void) {
+    notify_ipc_event_for_wakeup();
+}
+
+/// Suspends the caller asynchronously at 0 Hz (zero polling timers, zero OS
+/// threads) until `MissionControlIpcFilter` receives `'MCtg'`, `'MCsw'`, or
+/// `'MCqt'` (or `uninstall_ipc_filter()` wakes it for clean teardown).
+pub async fn wait_for_ipc_event() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll};
+
+    struct WaitIpcFuture;
+    impl Future for WaitIpcFuture {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if IPC_PENDING.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(());
+            }
+            if let Ok(mut slot) = IPC_WAKER.lock() {
+                *slot = Some(cx.waker().clone());
+            }
+            if IPC_PENDING.swap(false, Ordering::AcqRel) {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        }
+    }
+    WaitIpcFuture.await
+}
+
+pub fn set_overlay_visible_ipc(visible: bool) {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: atomic store in C++ bridge.
+        unsafe {
+            ffi::renku_mc_set_overlay_visible(u8::from(visible));
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = visible;
+    }
+}
+
 pub fn install_ipc_filter() {
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: installs once on live `be_app`.
+        // SAFETY: installs once on live `be_app` and wires static trampoline.
         unsafe {
+            ffi::renku_mc_set_ipc_wakeup(Some(ipc_wakeup_trampoline), std::ptr::null_mut());
             ffi::renku_mc_install_ipc_filter();
         }
     }
@@ -857,11 +923,13 @@ pub fn install_ipc_filter() {
 pub fn uninstall_ipc_filter() {
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: removes and deletes filter while `be_app` is still alive.
+        // SAFETY: clears wakeup callback and removes filter while `be_app` is alive.
         unsafe {
+            ffi::renku_mc_set_ipc_wakeup(None, std::ptr::null_mut());
             ffi::renku_mc_uninstall_ipc_filter();
         }
     }
+    notify_ipc_event_for_wakeup();
 }
 
 pub fn poll_workspace_switch_ipc() -> Option<(i32, i32)> {
@@ -889,11 +957,36 @@ pub fn poll_dismiss_ipc() -> bool {
     }
 }
 
+pub fn poll_quit_ipc() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: atomic flag exchange.
+        unsafe { ffi::renku_mc_poll_quit() != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
 pub fn send_dismiss_to_running(team_hint: Option<i32>) -> bool {
     #[cfg(target_os = "haiku")]
     {
         // SAFETY: sends BMessage('MCtg') via BMessenger to verified Exposé team.
         unsafe { ffi::renku_mc_send_dismiss_to_running(team_hint.unwrap_or(-1)) != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = team_hint;
+        false
+    }
+}
+
+pub fn send_quit_to_running(team_hint: Option<i32>) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: sends BMessage('MCqt') via BMessenger to verified Exposé team.
+        unsafe { ffi::renku_mc_send_quit_to_running(team_hint.unwrap_or(-1)) != 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {

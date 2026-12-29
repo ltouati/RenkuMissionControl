@@ -11,7 +11,9 @@ mod render;
 mod types;
 mod view;
 
-use crate::types::{MissionControlConfig, capture_initial_snapshot};
+use crate::types::{
+    MissionControlConfig, capture_daemon_warmup_snapshot, capture_initial_snapshot,
+};
 use crate::view::MissionControlView;
 use gpui::{
     App, AppContext, Application, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
@@ -134,6 +136,9 @@ fn main() -> ExitCode {
     }
 
     let keep_open = args.iter().any(|a| a == "--keep-open");
+    let daemon_mode = args.iter().any(|a| a == "--daemon");
+    let one_shot = args.iter().any(|a| a == "--one-shot") || (keep_open && !daemon_mode);
+    let quit_daemon = args.iter().any(|a| a == "--quit");
     let reduce_motion = args.iter().any(|a| a == "--reduce-motion");
     let force_overlay = args.iter().any(|a| a == "--force-overlay");
     let preview_progress = args
@@ -183,9 +188,25 @@ fn main() -> ExitCode {
         .and_then(|s| WorkspaceGrid::parse(s));
 
     let pid_path = pid_file_path();
-    // Prefer smooth animated IPC dismiss ('MCtg') targeting the verified
-    // overlay.pid team over SIGTERM so F3 / Ctrl+Up glides cleanly back to the
-    // desktop with zero black flash.
+
+    if quit_daemon {
+        if let Some(existing_pid) = running_instance_pid(&pid_path) {
+            if !bridge::send_quit_to_running(Some(existing_pid)) {
+                let _ = renku_mission_control::instance::dismiss_if_running(&pid_path);
+            }
+        } else {
+            let _ = bridge::send_quit_to_running(None);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if daemon_mode && running_instance_pid(&pid_path).is_some() {
+        return ExitCode::SUCCESS;
+    }
+
+    // Prefer smooth animated IPC toggle ('MCtg') targeting the verified
+    // overlay.pid team over SIGTERM so F3 / Ctrl+Up wakes or dismisses a
+    // resident daemon instantaneously with zero cold-start latency.
     if let Some(existing_pid) = running_instance_pid(&pid_path)
         && bridge::send_dismiss_to_running(Some(existing_pid))
     {
@@ -201,6 +222,9 @@ fn main() -> ExitCode {
         }
         ToggleAction::Run => {}
     }
+
+    let resident_mode = !one_shot;
+    let start_hidden = daemon_mode;
 
     let platform = match gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-MissionControl")
     {
@@ -220,19 +244,28 @@ fn main() -> ExitCode {
             None => Catalog::from_system_locale(),
         };
 
-        // Capture live window previews BEFORE our fullscreen overlay opens.
-        let snapshot = capture_initial_snapshot(grid_override, initial_workspace);
+        // Capture live window previews BEFORE our fullscreen overlay opens
+        // (or warm-cache only wallpaper/metrics when starting hidden as --daemon).
+        let snapshot = if start_hidden {
+            capture_daemon_warmup_snapshot(grid_override, initial_workspace)
+        } else {
+            capture_initial_snapshot(grid_override, initial_workspace)
+        };
         let screen = snapshot.metrics.screen;
 
         // Pin Mission Control across ALL workspaces as a borderless floating
-        // overlay so switching workspaces inside Exposé never hides or flashes
-        // the window.
-        let mc_flags = WindowFlags(
-            WindowFlags::BORDERLESS.0
-                | WindowFlags::FLOATING.0
-                | WindowFlags::ALL_WORKSPACES.0
-                | WindowFlags::MATCH_SCREEN.0,
-        );
+        // overlay with hardware-scaled HiDPI backing (`SCALED_BACKING` renders
+        // 1440x900 on 2880x1800 Retina = 4x fewer pixels, GPU-scaled 2x by
+        // app_server/venus_display while keeping native BWindow coordinates 1:1).
+        let mut mc_flags_bits = WindowFlags::BORDERLESS.0
+            | WindowFlags::FLOATING.0
+            | WindowFlags::ALL_WORKSPACES.0
+            | WindowFlags::MATCH_SCREEN.0
+            | WindowFlags::SCALED_BACKING.0;
+        if start_hidden {
+            mc_flags_bits |= WindowFlags::START_HIDDEN.0;
+        }
+        let mc_flags = WindowFlags(mc_flags_bits);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
@@ -259,6 +292,9 @@ fn main() -> ExitCode {
                             force_dark,
                             reduce_motion,
                             initial_workspace,
+                            grid_override,
+                            resident_mode,
+                            start_hidden,
                         },
                         window,
                         cx,
