@@ -32,10 +32,10 @@ case_keyboard_window_snapping() {
 
   snap_frame() {
     local zone="$1"
-    /boot/system/apps/MissionControl --snap "$zone"
+    /boot/system/apps/MissionControl --snap "$zone" >/dev/null
     sleep 0.6
     local frame
-    frame="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -i BRect | head -n 1 || true)"
+    frame="$(hey Terminal get Frame of Window 0 2>/dev/null | grep -oE 'BRect\([^)]+\)' | head -n 1 || true)"
     echo "Frame after --snap ${zone}: ${frame}" >&2
     test -n "$frame"
     printf '%s' "$frame"
