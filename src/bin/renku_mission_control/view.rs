@@ -2491,5 +2491,129 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn live_compositor_mode_emits_nonzero_alpha_and_handles_click_space_and_esc() {
+        use gpui::{
+            AppContext, Application, Bounds, Modifiers, MouseButton, Platform, WindowBounds,
+            WindowOptions, point, px, size,
+        };
+
+        let w1 = make_window(10, 1 << 0, Rect::new(40.0, 80.0, 500.0, 360.0), true, "Terminal");
+        let w2 = make_window(20, 1 << 0, Rect::new(600.0, 80.0, 500.0, 360.0), false, "Mail");
+        let snapshot = make_snapshot(WorkspaceGrid::new(2, 1), 0, vec![vec![w1, w2], vec![]]);
+        let screen = snapshot.metrics.screen;
+
+        let plat = gpui_renku::RenkuPlatform::new_headless_software(8);
+        let plat_for_run = plat.clone();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished_cb = finished.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
+            let plat_for_view = plat_for_run.clone();
+            let open_task = plat_for_run.open_window_with_flags(
+                gpui_renku::WindowFlags(
+                    gpui_renku::WindowFlags::BORDERLESS.0
+                        | gpui_renku::WindowFlags::TRANSPARENT.0,
+                ),
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let theme = HaikuTheme::dark();
+                    let catalog = Catalog::for_locale("en");
+                    let cfg = MissionControlConfig {
+                        platform: plat_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: false,
+                        initial_workspace: None,
+                        grid_override: Some(WorkspaceGrid::new(2, 1)),
+                        resident_mode: false,
+                        start_hidden: false,
+                        live_compositor_zoom: true,
+                    };
+                    cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.expect("live compositor window must open");
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                let _ = handle.update(cx, |v, _, cx| {
+                    settle_open(v);
+                    cx.notify();
+                });
+                // Yield once so RenkuPlatform's frame loop invokes platform_window.draw(&scene)
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                draw(cx);
+
+                // 1. Rendered center pixel (over live zoomed desktop) MUST have
+                // non-zero alpha so app_server's Window::ShapeContains() never
+                // treats live_compositor_zoom as click-through!
+                let (frames, quads, corner, center) = {
+                    let st = plat_for_run.primary_window_state().unwrap();
+                    let g = st.lock();
+                    (g.frames_drawn, g.last_quad_count, g.last_corner_bgra, g.last_center_bgra)
+                };
+                assert!(
+                    frames > 0 && quads > 0 && corner[3] > 0 && center[3] > 0,
+                    "live_compositor_zoom must emit non-zero alpha for hit-capture: frames={frames} quads={quads} corner={corner:?} center={center:?}"
+                );
+
+                // 2. Space toggles Quick-Zoom on, Escape closes Quick-Zoom, second Escape exits
+                let tok0 = handle.update(cx, |v, _, _| v.slots[0].token).unwrap();
+                dispatch(cx, key_down("space", Modifiers::default()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.quick_zoom_token).unwrap(),
+                    Some(tok0)
+                );
+                dispatch(cx, key_down("escape", Modifiers::default()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| (v.quick_zoom_token, v.timeline.phase())).unwrap(),
+                    (None, TimelinePhase::Open)
+                );
+                dispatch(cx, key_down("escape", Modifiers::default()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                    TimelinePhase::Exiting { focus_token: None }
+                );
+
+                // 3. Clicking a zoomed window slot selects and dismisses with focus_token
+                let _ = handle.update(cx, |v, _, _| settle_open(v));
+                draw(cx);
+                let (slot1_rect, slot1_tok) = handle
+                    .update(cx, |v, _, _| (v.slots[1].slot_rect, v.slots[1].token))
+                    .unwrap();
+                dispatch(cx, mouse_down(MouseButton::Left, slot1_rect.cx(), slot1_rect.cy()));
+                dispatch(cx, mouse_up(MouseButton::Left, slot1_rect.cx(), slot1_rect.cy()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
+                    TimelinePhase::Exiting {
+                        focus_token: Some(slot1_tok)
+                    }
+                );
+
+                finished_cb.set(true);
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+        assert!(finished.get(), "live compositor interaction test did not run");
+    }
 }
 

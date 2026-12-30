@@ -1133,13 +1133,27 @@ impl Render for MissionControlView {
             .unwrap_or(self.metrics.desktop_bg_rgb);
         let active_wp = self.wallpapers_by_ws.get(&self.active_workspace).cloned();
 
+        // Keep keyboard focus pinned to Mission Control while visible so
+        // Space (Quick-Zoom), Escape, arrows, and Enter always respond.
+        if !self.is_hidden && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+
         let mut root = div()
             .id("mc-root")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .overflow_hidden()
-            .when(!self.live_compositor_zoom, |d| d.bg(rgb(SPACE_BACKDROP_HEX)))
+            // In live compositor zoom mode, app_server's Window::ShapeContains()
+            // treats alpha == 0 pixels on B_TRANSPARENT_WINDOW as click-through.
+            // A 2/255 (~0.8%) invisible veil ensures every click, hover, and drag
+            // lands in Mission Control without darkening the live desktop.
+            .bg(if self.live_compositor_zoom {
+                rgba(0x0000_0002)
+            } else {
+                rgb(SPACE_BACKDROP_HEX)
+            })
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_move(cx.listener(Self::on_mouse_move))

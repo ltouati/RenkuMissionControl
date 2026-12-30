@@ -87,6 +87,9 @@ case_expose_3x2_mcsw_and_mctg_toggle_ipc() {
   ! grep -q '\[mc-trace\] f=2 .*morph=0\.000' /tmp/mc_3x2.log
   grep -q 'phase=Open' /tmp/mc_3x2.log
 
+  # Verify overlay holds active focus so Space/Esc/arrows always reach MissionControl
+  hey application/x-vnd.RenkuOS-MissionControl get Active of Window 0 | grep -q TRUE
+
   # Route 'MCqz' Quick-Zoom peek IPC -> enlarges selected window card, then toggles back to grid
   /boot/system/apps/MissionControl --quick-zoom
   sleep 0.8
@@ -198,17 +201,20 @@ case_resident_daemon_instant_reopen_and_quit() {
   sleep 1.5
   kill -0 "$D_PID"
 
-  # 2. First toggle via fast C++ mc-toggle wakes daemon with cached wallpaper
+  # 2. First toggle via fast C++ mc-toggle wakes daemon with active keyboard focus
   /boot/system/bin/mc-toggle
   sleep 1.5
   kill -0 "$D_PID"
   grep -q 'resident-wake ready' /tmp/mc_daemon.log
+  hey application/x-vnd.RenkuOS-MissionControl get Hidden of Window 0 | grep -q FALSE
+  hey application/x-vnd.RenkuOS-MissionControl get Active of Window 0 | grep -q TRUE
   e2e_screenshot mc_resident_open
 
   # 3. Second toggle via mc-toggle dismisses Exposé into hidden standby WITHOUT exiting daemon
   /boot/system/bin/mc-toggle
   sleep 1.5
   kill -0 "$D_PID"
+  hey application/x-vnd.RenkuOS-MissionControl get Hidden of Window 0 | grep -q TRUE
 
   # 4. While hidden, --switch-workspace must NOT be swallowed by daemon (passes through cleanly)
   /boot/system/apps/MissionControl --switch-workspace right --reduce-motion
@@ -225,7 +231,7 @@ case_resident_daemon_instant_reopen_and_quit() {
   WAKE_COUNT="$(grep -c 'resident-wake ready' /tmp/mc_daemon.log || true)"
   echo "Resident wake count: $WAKE_COUNT"
   test "$WAKE_COUNT" -ge 2
-  grep -qE 'resident-wake ready.*sync_cap=[012]\)' /tmp/mc_daemon.log
+  grep -qE 'resident-wake ready.*sync_cap=[012]([ )]|$)' /tmp/mc_daemon.log
 
   # 6. mc-toggle --quit forwards flags to MissionControl and shuts down daemon cleanly
   /boot/system/bin/mc-toggle --quit
