@@ -638,7 +638,7 @@ impl MissionControlView {
             }),
         };
         let paint_order = sort_slots_for_paint(&self.slots, &front_to_back_tokens, top_token);
-        let highlight_alpha = self.pose.morph_t.clamp(0.0, 1.0);
+        let highlight_alpha = self.active_highlight_alpha();
 
         let mut elements = Vec::with_capacity(self.slots.len() + 1);
         for idx in paint_order {
@@ -1073,16 +1073,18 @@ impl Render for MissionControlView {
             let dt = now.duration_since(self.last_frame_at).as_secs_f32();
             self.last_frame_at = now;
             self.pose = self.timeline.advance(dt);
+            self.step_pending_compositor_clear();
             if self.trace_enabled {
                 self.trace_frame += 1;
                 eprintln!(
-                    "[mc-trace] f={} t={:.1}ms dt={:.1}ms morph={:.3} strip_y={:.1} phase={:?}",
+                    "[mc-trace] f={} t={:.1}ms dt={:.1}ms morph={:.3} strip_y={:.1} phase={:?} hl={:.0}",
                     self.trace_frame,
                     now.duration_since(self.started_at).as_secs_f64() * 1000.0,
                     dt * 1000.0,
                     self.pose.morph_t,
                     self.pose.strip_offset_y,
                     self.pose.phase,
+                    self.active_highlight_alpha(),
                 );
             }
             if self.timeline.is_animating() {

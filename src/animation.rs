@@ -253,6 +253,18 @@ impl MissionTimeline {
     }
 }
 
+/// Opacity for the golden selection rectangle around the active window.
+/// Hidden throughout Enter, Exit, Dismissed, and workspace slide transitions
+/// so the rectangle only appears once Exposé settles (`Open`) and vanishes
+/// immediately before Exposé-out begins.
+pub fn selection_highlight_alpha(phase: TimelinePhase, is_sliding: bool) -> f32 {
+    if phase == TimelinePhase::Open && !is_sliding {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// Evaluates the staggered title pill curve with zero heap allocations:
 /// held invisible while windows separate (`0.0..=0.38`), then eased in smoothly
 /// (`0.38..=1.0`).
@@ -1039,5 +1051,24 @@ mod tests {
         tracker.clear();
         assert_eq!(tracker.appear_id_for(2), None);
         assert_eq!(tracker.appear_id_for(3), None);
+    }
+
+    #[test]
+    fn selection_highlight_only_appears_when_open_and_disappears_on_exit() {
+        assert_eq!(selection_highlight_alpha(TimelinePhase::Entering, false), 0.0);
+        assert_eq!(selection_highlight_alpha(TimelinePhase::Open, false), 1.0);
+        assert_eq!(selection_highlight_alpha(TimelinePhase::Open, true), 0.0);
+        assert_eq!(
+            selection_highlight_alpha(TimelinePhase::Exiting { focus_token: None }, false),
+            0.0
+        );
+        assert_eq!(
+            selection_highlight_alpha(TimelinePhase::Exiting { focus_token: Some(7) }, false),
+            0.0
+        );
+        assert_eq!(
+            selection_highlight_alpha(TimelinePhase::Dismissed { focus_token: None }, false),
+            0.0
+        );
     }
 }

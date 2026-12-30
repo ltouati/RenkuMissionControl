@@ -17,7 +17,7 @@ use renku_kit::HaikuTheme;
 use renku_kit::animation::Motion;
 use renku_mission_control::animation::{
     AddedWorkspaceTracker, MissionTimeline, TimelinePhase, TimelinePose, WorkspaceSlideTimeline,
-    drag_ghost_target_size,
+    drag_ghost_target_size, selection_highlight_alpha,
 };
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
@@ -44,6 +44,7 @@ pub struct MissionControlView {
     pub grid_override: Option<WorkspaceGrid>,
     pub resident_mode: bool,
     pub live_compositor_zoom: bool,
+    pub pending_compositor_clear: Option<(u32, u8)>,
     pub is_hidden: bool,
     pub force_initial_live_refresh: bool,
     pub live_pump_gen: u64,
@@ -97,6 +98,7 @@ impl MissionControlView {
         }
         self.native_cleaned_up = true;
         self.dismiss_dispatched = true;
+        self.pending_compositor_clear = None;
         self.live_worker.shutdown();
         if self.live_compositor_zoom {
             bridge::clear_window_transforms(0);
@@ -170,6 +172,7 @@ impl MissionControlView {
             grid_override: config.grid_override,
             resident_mode: config.resident_mode,
             live_compositor_zoom: config.live_compositor_zoom,
+            pending_compositor_clear: None,
             is_hidden: config.start_hidden,
             force_initial_live_refresh: false,
             live_pump_gen: 0,
@@ -414,6 +417,7 @@ impl MissionControlView {
 
     pub fn enter_hidden_standby(&mut self, window: &mut Window) {
         self.is_hidden = true;
+        self.pending_compositor_clear = None;
         self.force_initial_live_refresh = false;
         self.dismiss_dispatched = false;
         self.drag = None;
@@ -584,6 +588,7 @@ impl MissionControlView {
         self.drag = None;
         self.slide = None;
         self.added_ws.clear();
+        self.pending_compositor_clear = None;
         self.dismiss_dispatched = false;
         self.is_hidden = false;
 
@@ -792,6 +797,26 @@ impl MissionControlView {
         }
     }
 
+    pub fn active_highlight_alpha(&self) -> f32 {
+        selection_highlight_alpha(self.pose.phase, self.slide.is_some())
+    }
+
+    /// Advances the 1-frame pre-exit delay so GPUI paints and presents a
+    /// borderless frame (with the golden active-window rectangle gone) BEFORE
+    /// triggering the compositor Exposé-out zoom animation.
+    pub fn step_pending_compositor_clear(&mut self) {
+        if let Some((duration_ms, delay_frames)) = self.pending_compositor_clear {
+            if delay_frames > 0 {
+                self.pending_compositor_clear = Some((duration_ms, delay_frames - 1));
+            } else {
+                self.pending_compositor_clear = None;
+                if self.live_compositor_zoom {
+                    bridge::clear_window_transforms(duration_ms);
+                }
+            }
+        }
+    }
+
     pub fn begin_exit(&mut self, focus_token: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
         self.quick_zoom_token = None;
@@ -802,16 +827,24 @@ impl MissionControlView {
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
         // Raise & unminimize the clicked target window NOW while Mission Control
-        // covers the desktop, and smoothly zoom real windows back to their native
-        // frames in compositor mode!
+        // covers the desktop, and immediately drop the selection rectangle
+        // (`Exiting` pose) BEFORE starting the compositor Exposé-out zoom!
         if let Some(tok) = focus_token {
             bridge::focus_window(tok, self.active_workspace);
         }
-        if self.live_compositor_zoom {
-            bridge::clear_window_transforms(if self.reduce_motion { 0 } else { 170 });
-        }
         self.timeline.start_exit(focus_token);
+        self.pose = self.timeline.current_pose();
         self.last_frame_at = Instant::now();
+        if self.live_compositor_zoom {
+            if self.reduce_motion {
+                self.pending_compositor_clear = None;
+                bridge::clear_window_transforms(0);
+            } else {
+                // Present 1 borderless frame first so the golden selection
+                // rectangle disappears visibly before Exposé-out zoom starts.
+                self.pending_compositor_clear = Some((150, 1));
+            }
+        }
         if self.reduce_motion {
             self.pose = self.timeline.advance(0.0);
             self.finish_dismiss_if_ready(window, cx);
@@ -2614,6 +2647,139 @@ mod tests {
             .detach();
         });
         assert!(finished.get(), "live compositor interaction test did not run");
+    }
+
+    #[test]
+    fn active_window_highlight_appears_only_at_end_of_enter_and_disappears_before_exit() {
+        use gpui::{
+            AppContext, Application, Bounds, Modifiers, Platform, WindowBounds, WindowOptions,
+            point, px, size,
+        };
+
+        let w1 = make_window(10, 1 << 0, Rect::new(40.0, 80.0, 500.0, 360.0), true, "Terminal");
+        let w2 = make_window(20, 1 << 0, Rect::new(600.0, 80.0, 500.0, 360.0), false, "Mail");
+        let snapshot = make_snapshot(WorkspaceGrid::new(2, 1), 0, vec![vec![w1, w2], vec![]]);
+        let screen = snapshot.metrics.screen;
+
+        let plat = gpui_renku::RenkuPlatform::new_headless_software(8);
+        let plat_for_run = plat.clone();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished_cb = finished.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
+            let plat_for_view = plat_for_run.clone();
+            let open_task = plat_for_run.open_window_with_flags(
+                gpui_renku::WindowFlags(
+                    gpui_renku::WindowFlags::BORDERLESS.0
+                        | gpui_renku::WindowFlags::TRANSPARENT.0,
+                ),
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let theme = HaikuTheme::dark();
+                    let catalog = Catalog::for_locale("en");
+                    let cfg = MissionControlConfig {
+                        platform: plat_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: false,
+                        initial_workspace: None,
+                        grid_override: Some(WorkspaceGrid::new(2, 1)),
+                        resident_mode: false,
+                        start_hidden: false,
+                        live_compositor_zoom: true,
+                    };
+                    cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.expect("window must open");
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                // 1. Mid-enter: morph_t > 0.5, phase is still Entering -> highlight MUST be 0.0
+                let mid_hl = handle
+                    .update(cx, |v, _, _| {
+                        v.pose = v.timeline.advance(0.001); // warmup
+                        v.pose = v.timeline.advance(0.060);
+                        v.pose = v.timeline.advance(0.060);
+                        assert_eq!(v.pose.phase, TimelinePhase::Entering);
+                        assert!(v.pose.morph_t > 0.5);
+                        v.active_highlight_alpha()
+                    })
+                    .unwrap();
+                assert_eq!(mid_hl, 0.0, "active rectangle must stay hidden while Entering");
+
+                // 2. End of enter animation (Open): highlight MUST appear (1.0)
+                let open_hl = handle
+                    .update(cx, |v, _, _| {
+                        settle_open(v);
+                        assert_eq!(v.pose.phase, TimelinePhase::Open);
+                        v.active_highlight_alpha()
+                    })
+                    .unwrap();
+                assert_eq!(open_hl, 1.0, "active rectangle must appear once Open");
+
+                // 3. Pressing Escape starts exit: highlight MUST drop to 0.0 IMMEDIATELY,
+                // and live compositor exit zoom stays deferred by 1 frame so the
+                // borderless frame renders BEFORE Exposé-out begins!
+                dispatch(cx, key_down("escape", Modifiers::default()));
+                let (exit_phase, exit_hl, pending_clear) = handle
+                    .update(cx, |v, _, _| {
+                        (
+                            v.pose.phase,
+                            v.active_highlight_alpha(),
+                            v.pending_compositor_clear,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(exit_phase, TimelinePhase::Exiting { focus_token: None });
+                assert_eq!(
+                    exit_hl, 0.0,
+                    "active rectangle must disappear immediately before Exposé-out"
+                );
+                assert!(
+                    pending_clear.is_some(),
+                    "compositor exit zoom must wait 1 frame so borderless frame presents first"
+                );
+
+                // First render presents the borderless frame (still waiting 1 frame);
+                // second render dispatches clear_window_transforms and clears pending flag.
+                draw(cx);
+                let after_first = handle
+                    .update(cx, |v, _, _| v.pending_compositor_clear)
+                    .unwrap();
+                assert!(
+                    after_first.is_some(),
+                    "first exit render must paint borderless frame before starting compositor zoom-out"
+                );
+                draw(cx);
+                let after_second = handle
+                    .update(cx, |v, _, _| v.pending_compositor_clear)
+                    .unwrap();
+                assert!(
+                    after_second.is_none(),
+                    "second exit render must dispatch the deferred compositor zoom-out"
+                );
+
+                finished_cb.set(true);
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+        assert!(finished.get(), "highlight timing test did not run");
     }
 }
 

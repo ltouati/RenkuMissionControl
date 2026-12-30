@@ -85,7 +85,8 @@ case_expose_3x2_mcsw_and_mctg_toggle_ipc() {
   # Verify enter animation progressed immediately (no frozen multi-frame screenshot hold) and reached Open
   grep -q '\[mc-trace\] f=2 ' /tmp/mc_3x2.log
   ! grep -q '\[mc-trace\] f=2 .*morph=0\.000' /tmp/mc_3x2.log
-  grep -q 'phase=Open' /tmp/mc_3x2.log
+  grep -q 'phase=Open .*hl=1' /tmp/mc_3x2.log
+  ! grep -q 'phase=Entering .*hl=1' /tmp/mc_3x2.log
 
   # Verify overlay holds active focus so Space/Esc/arrows always reach MissionControl
   hey application/x-vnd.RenkuOS-MissionControl get Active of Window 0 | grep -q TRUE
@@ -116,6 +117,7 @@ case_expose_3x2_mcsw_and_mctg_toggle_ipc() {
     sleep 0.25
   done
   test "$DISMISSED" -eq 1
+  ! grep -q 'phase=Exiting .*hl=1' /tmp/mc_3x2.log
   wait "$MC_PID" 2>/dev/null || true
 
   e2e_kill_app "apps/Terminal"
