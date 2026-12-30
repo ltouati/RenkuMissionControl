@@ -200,6 +200,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.iter().any(|a| a == "--quick-zoom") {
+        let sent = bridge::send_quick_zoom_to_running(running_instance_pid(&pid_path));
+        return if sent {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     if daemon_mode && running_instance_pid(&pid_path).is_some() {
         return ExitCode::SUCCESS;
     }
@@ -244,12 +253,16 @@ fn main() -> ExitCode {
             None => Catalog::from_system_locale(),
         };
 
+        // Use compositor-native live window zoom when app_server supports
+        // AS_SET_WINDOW_TRANSFORMS (unless --force-overlay requests preview mode).
+        let live_compositor_zoom = !force_overlay && bridge::has_window_transforms();
+
         // Capture live window previews BEFORE our fullscreen overlay opens
-        // (or warm-cache only wallpaper/metrics when starting hidden as --daemon).
+        // (or zero-screenshot metadata only when using live compositor zoom).
         let snapshot = if start_hidden {
-            capture_daemon_warmup_snapshot(grid_override, initial_workspace)
+            capture_daemon_warmup_snapshot(grid_override, initial_workspace, live_compositor_zoom)
         } else {
-            capture_initial_snapshot(grid_override, initial_workspace)
+            capture_initial_snapshot(grid_override, initial_workspace, live_compositor_zoom)
         };
         let screen = snapshot.metrics.screen;
 
@@ -257,11 +270,17 @@ fn main() -> ExitCode {
         // overlay with hardware-scaled HiDPI backing (`SCALED_BACKING` renders
         // 1440x900 on 2880x1800 Retina = 4x fewer pixels, GPU-scaled 2x by
         // app_server/venus_display while keeping native BWindow coordinates 1:1).
+        // When `live_compositor_zoom` is active, mark the overlay TRANSPARENT
+        // so the real desktop wallpaper and live compositor-zoomed windows
+        // shine directly beneath our GPUI workspace strip and title pills.
         let mut mc_flags_bits = WindowFlags::BORDERLESS.0
             | WindowFlags::FLOATING.0
             | WindowFlags::ALL_WORKSPACES.0
             | WindowFlags::MATCH_SCREEN.0
             | WindowFlags::SCALED_BACKING.0;
+        if live_compositor_zoom {
+            mc_flags_bits |= WindowFlags::TRANSPARENT.0;
+        }
         if start_hidden {
             mc_flags_bits |= WindowFlags::START_HIDDEN.0;
         }
@@ -295,6 +314,7 @@ fn main() -> ExitCode {
                             grid_override,
                             resident_mode,
                             start_hidden,
+                            live_compositor_zoom,
                         },
                         window,
                         cx,

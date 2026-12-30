@@ -10,5 +10,7 @@ Open an application or switch workspaces above.	MissionControl		アプリを開�
 Minimized	MissionControl		最小化
 Untitled Window	MissionControl		名称未設定ウィンドウ
 Click a window to switch · Esc to close	MissionControl		ウィンドウをクリックして切替 · Esc で閉じる
+Click a window to switch · Space to zoom · Esc to close	MissionControl		クリックで切替 · Space で拡大 · Esc で閉じる
+Space or Esc to zoom out · Enter to switch	MissionControl		Space / Esc で戻す · Enter で切替
 Columns	MissionControl		列
 Rows	MissionControl		行

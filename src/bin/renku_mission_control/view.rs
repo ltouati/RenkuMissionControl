@@ -22,7 +22,7 @@ use renku_mission_control::animation::{
 use renku_mission_control::bridge::{self, DesktopMetrics, NativeWindowInfo};
 use renku_mission_control::expose_layout::{
     ExposeConfig, ExposeSlot, NavDirection, Rect, WindowCardInput, navigate_slots,
-    solve_expose_layout,
+    solve_expose_layout, solve_quick_zoom_rect,
 };
 use renku_mission_control::i18n::Catalog;
 use renku_mission_control::live_refresh::{
@@ -43,6 +43,7 @@ pub struct MissionControlView {
     pub force_dark: Option<bool>,
     pub grid_override: Option<WorkspaceGrid>,
     pub resident_mode: bool,
+    pub live_compositor_zoom: bool,
     pub is_hidden: bool,
     pub force_initial_live_refresh: bool,
     pub live_pump_gen: u64,
@@ -64,6 +65,8 @@ pub struct MissionControlView {
     pub selected_idx: Option<usize>,
     pub hovered_token: Option<i32>,
     pub hovered_ws: Option<usize>,
+    pub quick_zoom_token: Option<i32>,
+    pub quick_zoom_hires: Option<(i32, Arc<RenderImage>)>,
     pub added_ws: AddedWorkspaceTracker,
     pub drag: Option<DragState>,
     pub timeline: MissionTimeline,
@@ -95,6 +98,9 @@ impl MissionControlView {
         self.native_cleaned_up = true;
         self.dismiss_dispatched = true;
         self.live_worker.shutdown();
+        if self.live_compositor_zoom {
+            bridge::clear_window_transforms(0);
+        }
         bridge::uninstall_ipc_filter();
         bridge::keep_window_previews(false);
     }
@@ -163,6 +169,7 @@ impl MissionControlView {
             force_dark: config.force_dark,
             grid_override: config.grid_override,
             resident_mode: config.resident_mode,
+            live_compositor_zoom: config.live_compositor_zoom,
             is_hidden: config.start_hidden,
             force_initial_live_refresh: false,
             live_pump_gen: 0,
@@ -184,6 +191,8 @@ impl MissionControlView {
             selected_idx: None,
             hovered_token: None,
             hovered_ws: None,
+            quick_zoom_token: None,
+            quick_zoom_hires: None,
             added_ws: AddedWorkspaceTracker::new(),
             drag: None,
             timeline,
@@ -235,6 +244,16 @@ impl MissionControlView {
                         break;
                     }
                 }
+                if bridge::poll_quick_zoom_ipc() {
+                    let res = this.update_in(cx, |view, _window, cx| {
+                        if !view.is_hidden {
+                            view.toggle_quick_zoom(None, cx);
+                        }
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
                 while let Some((dx, dy)) = bridge::poll_workspace_switch_ipc() {
                     let Some(dir) = SwitchDirection::from_delta(dx, dy) else {
                         continue;
@@ -258,7 +277,11 @@ impl MissionControlView {
         .detach();
 
         if !config.start_hidden {
-            view.spawn_live_refresh_pump(window, cx);
+            if view.live_compositor_zoom {
+                view.sync_compositor_transforms(if view.reduce_motion { 0 } else { 220 });
+            } else {
+                view.spawn_live_refresh_pump(window, cx);
+            }
         }
 
         view
@@ -399,8 +422,15 @@ impl MissionControlView {
         self.pending_switch_ws = None;
         self.hovered_token = None;
         self.hovered_ws = None;
+        self.quick_zoom_token = None;
+        if let Some((_, img)) = self.quick_zoom_hires.take() {
+            self.stale_images.push(img);
+        }
         self.live_pump_gen = self.live_pump_gen.wrapping_add(1);
         let _ = self.live_worker.drain_updates();
+        if self.live_compositor_zoom {
+            bridge::clear_window_transforms(0);
+        }
         bridge::set_overlay_visible_ipc(false);
         bridge::keep_window_previews(false);
         self.platform.set_window_visible(window.window_handle(), false);
@@ -432,35 +462,36 @@ impl MissionControlView {
         let workspace_count = self.grid.total();
         self.active_workspace = live_active.min(workspace_count.saturating_sub(1));
 
-        bridge::keep_window_previews(true);
+        if !self.live_compositor_zoom {
+            bridge::keep_window_previews(true);
 
-        // Reuse the cached wallpaper for this workspace in 0 ms (avoiding the
-        // 5.18M-pixel CPU downscale on every F3 press); capture only if absent
-        // or if the workspace solid background color changed.
-        let prev_bg = self.bg_rgb_by_ws.insert(
-            self.active_workspace,
-            self.metrics.desktop_bg_rgb,
-        );
-        let bg_changed = prev_bg.is_some_and(|old| old != self.metrics.desktop_bg_rgb);
-        if (bg_changed || !self.wallpapers_by_ws.contains_key(&self.active_workspace))
-            && let Some(wp) = bridge::capture_special_window(false, 1280, 800)
-                .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
-            && let Some(old_wp) = self.wallpapers_by_ws.insert(self.active_workspace, wp)
-        {
-            self.stale_images.push(old_wp);
-        }
-        if self.deskbar.is_none()
-            && let Some((db_img, db_rect)) = bridge::capture_special_window(true, 1280, 120)
-                .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)))
-        {
-            self.deskbar = Some((db_img, db_rect));
+            // Reuse the cached wallpaper for this workspace in 0 ms (avoiding the
+            // 5.18M-pixel CPU downscale on every F3 press); capture only if absent
+            // or if the workspace solid background color changed.
+            let prev_bg = self.bg_rgb_by_ws.insert(
+                self.active_workspace,
+                self.metrics.desktop_bg_rgb,
+            );
+            let bg_changed = prev_bg.is_some_and(|old| old != self.metrics.desktop_bg_rgb);
+            if (bg_changed || !self.wallpapers_by_ws.contains_key(&self.active_workspace))
+                && let Some(wp) = bridge::capture_special_window(false, 1280, 800)
+                    .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
+                && let Some(old_wp) = self.wallpapers_by_ws.insert(self.active_workspace, wp)
+            {
+                self.stale_images.push(old_wp);
+            }
+            if self.deskbar.is_none()
+                && let Some((db_img, db_rect)) = bridge::capture_special_window(true, 1280, 120)
+                    .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)))
+            {
+                self.deskbar = Some((db_img, db_rect));
+            }
         }
 
-        // Refresh window list with zero-blocking cached-preview wake: reuse any
-        // cached preview from `old_visuals` in 0 ms, cap synchronous capture to
-        // at most `MAX_SYNC_NEW_WINDOW_CAPTURES_ON_WAKE` brand-new uncached
-        // windows, and refresh all visible windows in parallel on `live_worker`
-        // during the enter glide.
+        // Refresh window list with zero-blocking wake: in live compositor zoom
+        // mode, zero preview captures are needed (app_server scales live
+        // WindowBuffers directly!); in overlay mode, reuse cached previews in
+        // 0 ms and cap new sync captures at 2.
         let mut old_visuals = std::mem::take(&mut self.visuals);
         let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
         let mut sync_captures = 0usize;
@@ -489,7 +520,9 @@ impl MissionControlView {
                 };
 
                 let has_cached_preview = prev.as_ref().is_some_and(|v| v.preview.is_some());
-                let (preview, pw, ph, preview_hash) = if is_active_ws
+                let (preview, pw, ph, preview_hash) = if self.live_compositor_zoom {
+                    (None, win.frame.w.max(240.0), win.frame.h.max(160.0), 0)
+                } else if is_active_ws
                     && should_capture_sync_on_wake(has_cached_preview, sync_captures)
                 {
                     sync_captures += 1;
@@ -544,6 +577,10 @@ impl MissionControlView {
         };
         self.hovered_token = None;
         self.hovered_ws = None;
+        self.quick_zoom_token = None;
+        if let Some((_, img)) = self.quick_zoom_hires.take() {
+            self.stale_images.push(img);
+        }
         self.drag = None;
         self.slide = None;
         self.added_ws.clear();
@@ -560,19 +597,24 @@ impl MissionControlView {
         self.trace_frame = 0;
 
         bridge::set_overlay_visible_ipc(true);
-        self.force_initial_live_refresh = true;
         self.platform.set_window_visible(window.window_handle(), true);
-        self.spawn_live_refresh_pump(window, cx);
+        if self.live_compositor_zoom {
+            self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 220 });
+        } else {
+            self.force_initial_live_refresh = true;
+            self.spawn_live_refresh_pump(window, cx);
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
 
         if self.trace_enabled {
             eprintln!(
-                "[mc-trace] resident-wake ready in {:.1}ms (cached_wp={} wins={} sync_cap={})",
+                "[mc-trace] resident-wake ready in {:.1}ms (cached_wp={} wins={} sync_cap={} live_comp={})",
                 t_wake.elapsed().as_secs_f64() * 1000.0,
                 self.wallpapers_by_ws.contains_key(&self.active_workspace),
                 self.slots.len(),
                 sync_captures,
+                self.live_compositor_zoom,
             );
         }
     }
@@ -632,17 +674,141 @@ impl MissionControlView {
         }
     }
 
+    pub fn expose_viewport(&self) -> Rect {
+        let strip_h = self.strip_layout.strip_rect.h;
+        Rect::new(
+            0.0,
+            strip_h,
+            self.metrics.screen.w,
+            (self.metrics.screen.h - strip_h - 36.0).max(200.0),
+        )
+    }
+
+    pub fn quick_zoom_rect(&self, token: i32) -> Option<Rect> {
+        let vis = self.visuals.get(&token)?;
+        Some(solve_quick_zoom_rect(
+            vis.preview_w.max(vis.info.frame.w),
+            vis.preview_h.max(vis.info.frame.h),
+            self.expose_viewport(),
+        ))
+    }
+
+    pub fn build_compositor_transforms(&self) -> Vec<bridge::WindowTransformSpec> {
+        let dragging_token = self.drag.as_ref().filter(|d| d.active).map(|d| d.token);
+        let mut specs = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let Some(vis) = self.visuals.get(&slot.token) else {
+                continue;
+            };
+            if vis.info.is_minimized {
+                continue;
+            }
+            let (target, alpha, z_order) = if self.quick_zoom_token == Some(slot.token) {
+                (
+                    self.quick_zoom_rect(slot.token).unwrap_or(slot.slot_rect),
+                    255u8,
+                    100i32,
+                )
+            } else if self.quick_zoom_token.is_some() {
+                (slot.slot_rect, 96u8, 0i32)
+            } else {
+                let a = if dragging_token == Some(slot.token) {
+                    90u8
+                } else {
+                    255u8
+                };
+                let z = if self.hovered_token == Some(slot.token) {
+                    10i32
+                } else {
+                    0i32
+                };
+                (slot.slot_rect, a, z)
+            };
+            specs.push(bridge::WindowTransformSpec {
+                token: slot.token,
+                target,
+                alpha,
+                z_order,
+            });
+        }
+        specs
+    }
+
+    pub fn sync_compositor_transforms(&self, duration_ms: u32) {
+        if !self.live_compositor_zoom || self.is_hidden {
+            return;
+        }
+        let specs = self.build_compositor_transforms();
+        let _ = bridge::set_window_transforms(&specs, duration_ms);
+    }
+
+    pub fn clear_quick_zoom(&mut self, cx: &mut Context<Self>) {
+        if self.quick_zoom_token.is_none() && self.quick_zoom_hires.is_none() {
+            return;
+        }
+        self.quick_zoom_token = None;
+        if let Some((_, img)) = self.quick_zoom_hires.take() {
+            self.stale_images.push(img);
+        }
+        self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 180 });
+        cx.notify();
+    }
+
+    pub fn set_quick_zoom_token(&mut self, token: i32, cx: &mut Context<Self>) {
+        let Some(slot_idx) = self.slots.iter().position(|s| s.token == token) else {
+            self.clear_quick_zoom(cx);
+            return;
+        };
+        self.selected_idx = Some(slot_idx);
+        self.drag = None;
+        self.quick_zoom_token = Some(token);
+        if self.live_compositor_zoom {
+            self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 180 });
+        } else if self.quick_zoom_hires.as_ref().is_none_or(|(t, _)| *t != token) {
+            if let Some((_, old)) = self.quick_zoom_hires.take() {
+                self.stale_images.push(old);
+            }
+            if let Some(cap) = bridge::capture_window_preview(token, 1600, 1040)
+                && let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra)
+            {
+                self.quick_zoom_hires = Some((token, img));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_quick_zoom(&mut self, token: Option<i32>, cx: &mut Context<Self>) {
+        if self.quick_zoom_token.is_some()
+            && (token.is_none() || token == self.quick_zoom_token)
+        {
+            self.clear_quick_zoom(cx);
+            return;
+        }
+        let target = token
+            .or(self.hovered_token)
+            .or_else(|| self.selected_idx.and_then(|i| self.slots.get(i)).map(|s| s.token));
+        if let Some(tok) = target {
+            self.set_quick_zoom_token(tok, cx);
+        }
+    }
+
     pub fn begin_exit(&mut self, focus_token: Option<i32>, window: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
+        self.quick_zoom_token = None;
+        if let Some((_, img)) = self.quick_zoom_hires.take() {
+            self.stale_images.push(img);
+        }
         self.added_ws.clear();
         self.switch_gen = self.switch_gen.wrapping_add(1);
         self.pending_switch_ws = None;
-        // Raise & unminimize the clicked target window NOW while our opaque
-        // floating Mission Control overlay still covers the desktop so by the
-        // time the 170ms exit morph lands, the real desktop matches pixel-for-
-        // pixel with zero Z-order flash.
+        // Raise & unminimize the clicked target window NOW while Mission Control
+        // covers the desktop, and smoothly zoom real windows back to their native
+        // frames in compositor mode!
         if let Some(tok) = focus_token {
             bridge::focus_window(tok, self.active_workspace);
+        }
+        if self.live_compositor_zoom {
+            bridge::clear_window_transforms(if self.reduce_motion { 0 } else { 170 });
         }
         self.timeline.start_exit(focus_token);
         self.last_frame_at = Instant::now();
@@ -734,6 +900,7 @@ impl MissionControlView {
         if ws >= self.grid.total() || ws == self.active_workspace {
             return;
         }
+        self.clear_quick_zoom(cx);
         self.added_ws.clear();
         let from_ws = self.active_workspace;
         let mut outgoing_slots = self.slots.clone();
@@ -747,6 +914,9 @@ impl MissionControlView {
 
         // Sync target workspace display mode before activating so sliding
         // inside Mission Control never triggers a hardware display modeset.
+        if self.live_compositor_zoom {
+            bridge::clear_window_transforms(0);
+        }
         bridge::sync_workspace_mode(from_ws, ws);
         bridge::activate_workspace(ws);
 
@@ -768,11 +938,12 @@ impl MissionControlView {
             self.recompute_layouts();
         }
 
-        let has_cached_wp = self.wallpapers_by_ws.contains_key(&ws);
-        let needs_window_capture = self.windows_by_ws.get(ws).is_some_and(|list| {
-            list.iter()
-                .any(|w| self.visuals.get(&w.token).is_none_or(|v| v.preview.is_none()))
-        });
+        let has_cached_wp = self.live_compositor_zoom || self.wallpapers_by_ws.contains_key(&ws);
+        let needs_window_capture = !self.live_compositor_zoom
+            && self.windows_by_ws.get(ws).is_some_and(|list| {
+                list.iter()
+                    .any(|w| self.visuals.get(&w.token).is_none_or(|v| v.preview.is_none()))
+            });
 
         if has_cached_wp && !needs_window_capture {
             self.finish_workspace_switch(
@@ -836,7 +1007,8 @@ impl MissionControlView {
 
         // Capture live incoming Desktop wallpaper if not already cached so the
         // space slide glides cleanly between real workspace backgrounds.
-        if !self.wallpapers_by_ws.contains_key(&ws)
+        if !self.live_compositor_zoom
+            && !self.wallpapers_by_ws.contains_key(&ws)
             && let Some(wp) = bridge::capture_special_window(false, 1280, 800)
                 .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra))
         {
@@ -849,7 +1021,7 @@ impl MissionControlView {
                 let (needs_preview, needs_icon) = self
                     .visuals
                     .get(&win.token)
-                    .map(|v| (v.preview.is_none(), v.icon.is_none()))
+                    .map(|v| (!self.live_compositor_zoom && v.preview.is_none(), v.icon.is_none()))
                     .unwrap_or((false, false));
                 if needs_icon && let Some(entry) = self.visuals.get_mut(&win.token) {
                     entry.icon = self
@@ -879,10 +1051,10 @@ impl MissionControlView {
         }
         self.recompute_layouts();
         self.selected_idx = if self.slots.is_empty() { None } else { Some(0) };
-
-        // Launch a fluid macOS-style horizontal/vertical workspace slide across
-        // the Exposé viewport and glide the active workspace ring in the top bar.
-        if self.reduce_motion {
+        if self.live_compositor_zoom {
+            self.slide = None;
+            self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 180 });
+        } else if self.reduce_motion {
             self.slide = None;
         } else {
             let (dir_x, dir_y) = slide_vector_for_transition(self.grid, from_ws, ws);
@@ -1151,6 +1323,7 @@ impl MissionControlView {
             bridge::activate_workspace(self.active_workspace);
         }
         self.recompute_layouts();
+        self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 180 });
         cx.notify();
     }
 
@@ -1178,6 +1351,7 @@ impl MissionControlView {
             }
         }
         self.recompute_layouts();
+        self.sync_compositor_transforms(if self.reduce_motion { 0 } else { 180 });
         cx.notify();
     }
 
@@ -1211,44 +1385,50 @@ impl MissionControlView {
             }
         }
         match key {
-            "escape" | "f3" => {
+            "escape" => {
+                if self.quick_zoom_token.is_some() {
+                    self.clear_quick_zoom(cx);
+                } else {
+                    self.begin_exit(None, window, cx);
+                }
+            }
+            "f3" => {
                 self.begin_exit(None, window, cx);
             }
-            "enter" | "space" => {
-                let tok = self
-                    .selected_idx
-                    .and_then(|i| self.slots.get(i))
-                    .map(|s| s.token);
+            "enter" => {
+                let tok = self.quick_zoom_token.or_else(|| {
+                    self.selected_idx
+                        .and_then(|i| self.slots.get(i))
+                        .map(|s| s.token)
+                });
                 self.begin_exit(tok, window, cx);
             }
-            "left" => {
-                self.selected_idx =
-                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Left);
-                cx.notify();
+            "space" => {
+                let target = self
+                    .hovered_token
+                    .or_else(|| self.selected_idx.and_then(|i| self.slots.get(i)).map(|s| s.token));
+                self.toggle_quick_zoom(target, cx);
             }
-            "right" => {
-                self.selected_idx =
-                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Right);
-                cx.notify();
-            }
-            "up" => {
-                self.selected_idx =
-                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Up);
-                cx.notify();
-            }
-            "down" => {
-                self.selected_idx =
-                    navigate_slots(&self.slots, self.selected_idx, NavDirection::Down);
-                cx.notify();
-            }
-            "tab" => {
-                let dir = if event.keystroke.modifiers.shift {
-                    NavDirection::Prev
-                } else {
-                    NavDirection::Next
+            "left" | "right" | "up" | "down" | "tab" => {
+                let dir = match key {
+                    "left" => NavDirection::Left,
+                    "right" => NavDirection::Right,
+                    "up" => NavDirection::Up,
+                    "down" => NavDirection::Down,
+                    _ if event.keystroke.modifiers.shift => NavDirection::Prev,
+                    _ => NavDirection::Next,
                 };
                 self.selected_idx = navigate_slots(&self.slots, self.selected_idx, dir);
-                cx.notify();
+                if self.quick_zoom_token.is_some()
+                    && let Some(tok) = self
+                        .selected_idx
+                        .and_then(|i| self.slots.get(i))
+                        .map(|s| s.token)
+                {
+                    self.set_quick_zoom_token(tok, cx);
+                } else {
+                    cx.notify();
+                }
             }
             k if k.len() == 1 => {
                 if !mods.control
@@ -1268,33 +1448,50 @@ impl MissionControlView {
     }
 
     pub fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.as_mut() else {
-            return;
-        };
-        let mx: f32 = event.position.x.into();
-        let my: f32 = event.position.y.into();
-        drag.cur_x = mx;
-        drag.cur_y = my;
-        if !drag.active {
-            let dx = mx - drag.start_x;
-            let dy = my - drag.start_y;
-            if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
-                drag.active = true;
+        let mut just_activated = false;
+        let mut needs_notify = false;
+        {
+            let Some(drag) = self.drag.as_mut() else {
+                return;
+            };
+            let mx: f32 = event.position.x.into();
+            let my: f32 = event.position.y.into();
+            drag.cur_x = mx;
+            drag.cur_y = my;
+            if !drag.active {
+                let dx = mx - drag.start_x;
+                let dy = my - drag.start_y;
+                if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
+                    drag.active = true;
+                    just_activated = true;
+                    if drag.preview.is_none()
+                        && let Some(cap) = bridge::capture_window_preview(drag.token, 260, 180)
+                        && let Some(img) = bgra_to_render_image(cap.width, cap.height, cap.bgra)
+                    {
+                        drag.preview = Some(img);
+                    }
+                }
+            }
+            if drag.active {
+                let prev_over = drag.drop_target.is_some();
+                drag.drop_target = hit_test_strip_drop(&self.strip_layout, mx, my);
+                let now_over = drag.drop_target.is_some();
+                if now_over != prev_over {
+                    let target = drag_ghost_target_size(drag.preview_w, drag.preview_h, now_over);
+                    let motion = if self.reduce_motion {
+                        Motion::instant()
+                    } else {
+                        Motion::interactive()
+                    };
+                    drag.ghost_size.animate_to(target, motion);
+                }
+                needs_notify = true;
             }
         }
-        if drag.active {
-            let prev_over = drag.drop_target.is_some();
-            drag.drop_target = hit_test_strip_drop(&self.strip_layout, mx, my);
-            let now_over = drag.drop_target.is_some();
-            if now_over != prev_over {
-                let target = drag_ghost_target_size(drag.preview_w, drag.preview_h, now_over);
-                let motion = if self.reduce_motion {
-                    Motion::instant()
-                } else {
-                    Motion::interactive()
-                };
-                drag.ghost_size.animate_to(target, motion);
-            }
+        if just_activated && self.live_compositor_zoom {
+            self.sync_compositor_transforms(0);
+        }
+        if needs_notify {
             cx.notify();
         }
     }
@@ -1314,6 +1511,9 @@ impl MissionControlView {
                     }
                 }
                 None => {
+                    if self.live_compositor_zoom {
+                        self.sync_compositor_transforms(0);
+                    }
                     cx.notify();
                 }
             }
@@ -1484,6 +1684,7 @@ mod tests {
                         grid_override: None,
                         resident_mode: false,
                         start_hidden: false,
+                        live_compositor_zoom: false,
                     };
                     cx.new(|cx| {
                         let mut view =
@@ -1583,12 +1784,35 @@ mod tests {
 
             dispatch(cx, key_down("tab", Modifiers::default()));
             let expected_tok1 = handle.update(cx, |v, _, _| v.slots[1].token).unwrap();
+            // Space toggles Quick-Zoom peek on the selected window (without dismissing!)
             dispatch(cx, key_down("space", Modifiers::default()));
             assert_eq!(
-                handle.update(cx, |v, _, _| v.timeline.phase()).unwrap(),
-                TimelinePhase::Exiting {
-                    focus_token: Some(expected_tok1)
-                }
+                handle.update(cx, |v, _, _| (v.quick_zoom_token, v.timeline.phase())).unwrap(),
+                (Some(expected_tok1), TimelinePhase::Open)
+            );
+            // Arrow/Tab while zoomed cycles Quick-Zoom seamlessly to the next window
+            dispatch(cx, key_down("tab", Modifiers::default()));
+            let expected_tok2 = handle.update(cx, |v, _, _| v.slots[2].token).unwrap();
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.quick_zoom_token).unwrap(),
+                Some(expected_tok2)
+            );
+            // Escape while zoomed exits Quick-Zoom back to grid (stays Open!)
+            dispatch(cx, key_down("escape", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| (v.quick_zoom_token, v.timeline.phase())).unwrap(),
+                (None, TimelinePhase::Open)
+            );
+            // Space again zooms in, Enter activates that zoomed window & exits
+            dispatch(cx, key_down("space", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| v.quick_zoom_token).unwrap(),
+                Some(expected_tok2)
+            );
+            dispatch(cx, key_down("enter", Modifiers::default()));
+            assert_eq!(
+                handle.update(cx, |v, _, _| (v.quick_zoom_token, v.timeline.phase())).unwrap(),
+                (None, TimelinePhase::Exiting { focus_token: Some(expected_tok2) })
             );
             reset_open(cx);
 
@@ -2055,6 +2279,7 @@ mod tests {
                         grid_override: None,
                         resident_mode: false,
                         start_hidden: false,
+                        live_compositor_zoom: false,
                     };
                     cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
                 },
@@ -2169,6 +2394,7 @@ mod tests {
                         grid_override: Some(WorkspaceGrid::new(3, 1)),
                         resident_mode: true,
                         start_hidden: true,
+                        live_compositor_zoom: false,
                     };
                     cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
                 },
@@ -2228,6 +2454,42 @@ mod tests {
             .detach();
         });
         assert!(finished.get(), "resident daemon lifecycle test did not run");
+    }
+
+    #[test]
+    fn build_compositor_transforms_lifts_quick_zoom_dims_siblings_and_skips_minimized() {
+        let w1 = make_window(10, 1 << 0, Rect::new(40.0, 80.0, 500.0, 360.0), true, "Terminal");
+        let w2 = make_window(20, 1 << 0, Rect::new(600.0, 80.0, 500.0, 360.0), false, "Mail");
+        let mut w3 = make_window(30, 1 << 0, Rect::new(100.0, 400.0, 400.0, 300.0), false, "Mini");
+        w3.is_minimized = true;
+        let snapshot = make_snapshot(WorkspaceGrid::new(2, 1), 0, vec![vec![w1, w2, w3], vec![]]);
+
+        run_headless_view_test(snapshot, |handle, _any_win, cx| {
+            let _ = handle.update(cx, |v, _, cx| {
+                v.live_compositor_zoom = true;
+
+                // Grid mode: only non-minimized windows emitted at alpha 255
+                let grid_specs = v.build_compositor_transforms();
+                assert_eq!(grid_specs.len(), 2);
+                assert!(grid_specs.iter().all(|s| s.token != 30 && s.alpha == 255));
+
+                // Spacebar Quick-Zoom on token 10: lifts to z_order=100, dims sibling 20 to alpha=96
+                v.toggle_quick_zoom(Some(10), cx);
+                let zoom_specs = v.build_compositor_transforms();
+                let s10 = zoom_specs.iter().find(|s| s.token == 10).unwrap();
+                let s20 = zoom_specs.iter().find(|s| s.token == 20).unwrap();
+                assert_eq!(s10.z_order, 100);
+                assert_eq!(s10.alpha, 255);
+                assert!(s10.target.w > v.slots[0].slot_rect.w, "quick-zoom must enlarge target rect");
+                assert_eq!(s20.z_order, 0);
+                assert_eq!(s20.alpha, 96);
+
+                // Toggling Quick-Zoom off restores both to alpha 255 & grid slot_rect
+                v.toggle_quick_zoom(Some(10), cx);
+                let back_specs = v.build_compositor_transforms();
+                assert!(back_specs.iter().all(|s| s.alpha == 255 && s.z_order == 0));
+            });
+        });
     }
 }
 

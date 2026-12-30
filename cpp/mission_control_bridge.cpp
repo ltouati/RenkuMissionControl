@@ -193,12 +193,14 @@ typedef status_t (*BounceWorkspaceEdgeFn)(int32, int32);
 static const uint32 kMsgSwitchWorkspace = 'MCsw';
 static const uint32 kMsgToggleDismiss = 'MCtg';
 static const uint32 kMsgQuitDaemon = 'MCqt';
+static const uint32 kMsgQuickZoom = 'MCqz';
 static const uint32 kMsgSetDeskbarSlideHidden = 'RShd';
 typedef void (*McIpcWakeupFn)(void* user_data);
 static std::mutex gIpcMutex;
 static std::deque<std::pair<int32_t, int32_t>> gPendingSwitches;
 static std::atomic<bool> gPendingDismiss{false};
 static std::atomic<bool> gPendingQuit{false};
+static std::atomic<bool> gPendingQuickZoom{false};
 static std::atomic<bool> gOverlayVisible{true};
 static McIpcWakeupFn gIpcWakeupFn = nullptr;
 static void* gIpcWakeupData = nullptr;
@@ -257,6 +259,11 @@ public:
 		}
 		if (message != nullptr && message->what == kMsgQuitDaemon) {
 			gPendingQuit.store(true, std::memory_order_release);
+			notify_ipc_wakeup();
+			return B_SKIP_MESSAGE;
+		}
+		if (message != nullptr && message->what == kMsgQuickZoom) {
+			gPendingQuickZoom.store(true, std::memory_order_release);
 			notify_ipc_wakeup();
 			return B_SKIP_MESSAGE;
 		}
@@ -1132,6 +1139,12 @@ renku_mc_poll_quit(void)
 }
 
 int32_t
+renku_mc_poll_quick_zoom(void)
+{
+	return gPendingQuickZoom.exchange(false, std::memory_order_acq_rel) ? 1 : 0;
+}
+
+int32_t
 renku_mc_is_team_mission_control(int32_t team)
 {
 	if (team <= 10 || be_roster == nullptr)
@@ -1194,6 +1207,12 @@ int32_t
 renku_mc_send_quit_to_running(int32_t team_hint)
 {
 	return send_simple_ipc_to_running(kMsgQuitDaemon, team_hint);
+}
+
+int32_t
+renku_mc_send_quick_zoom_to_running(int32_t team_hint)
+{
+	return send_simple_ipc_to_running(kMsgQuickZoom, team_hint);
 }
 
 int32_t
@@ -2289,6 +2308,68 @@ renku_mc_run_native_workspace_slide(int32_t from_ws, int32_t target_ws,
 	// Restore Deskbar cleanly on the destination workspace
 	deskbarGuard.Restore();
 	return 0;
+}
+
+struct RenkuMcWindowTransform {
+	int32_t token;
+	float left;
+	float top;
+	float right;
+	float bottom;
+	uint8_t alpha;
+	int32_t z_order;
+};
+
+struct AbiWindowTransformSpec {
+	int32 window_token;
+	BRect target_frame;
+	uint8 alpha;
+	int32 z_order;
+};
+
+typedef status_t (*SetWindowTransformsFn)(const AbiWindowTransformSpec*,
+	int32, uint32);
+
+static SetWindowTransformsFn
+resolve_set_window_transforms_fn()
+{
+	static SetWindowTransformsFn fn = reinterpret_cast<SetWindowTransformsFn>(
+		dlsym(RTLD_DEFAULT,
+			"_ZN8BPrivate21set_window_transformsEPKNS_21window_transform_specEij"));
+	return fn;
+}
+
+int32_t
+renku_mc_has_window_transforms(void)
+{
+	SetWindowTransformsFn fn = resolve_set_window_transforms_fn();
+	if (fn == nullptr)
+		return 0;
+	if (be_app == nullptr)
+		return 1;
+	// Verify running app_server actually handles AS_SET_WINDOW_TRANSFORMS
+	// (no-op clear returns B_OK; older app_server replies B_ERROR).
+	return fn(nullptr, 0, 0) == B_OK ? 1 : 0;
+}
+
+int32_t
+renku_mc_set_window_transforms(const RenkuMcWindowTransform* items,
+	int32_t count, uint32_t duration_ms)
+{
+	if (count < 0 || count > 64 || (count > 0 && items == nullptr))
+		return -1;
+	SetWindowTransformsFn fn = resolve_set_window_transforms_fn();
+	if (fn == nullptr)
+		return -2;
+	AbiWindowTransformSpec specs[64];
+	for (int32_t i = 0; i < count; i++) {
+		specs[i].window_token = items[i].token;
+		specs[i].target_frame = BRect(items[i].left, items[i].top,
+			items[i].right, items[i].bottom);
+		specs[i].alpha = items[i].alpha;
+		specs[i].z_order = items[i].z_order;
+	}
+	return fn(count > 0 ? specs : nullptr, count, duration_ms) == B_OK ? 0 : -3;
 }
 
 } // extern "C"

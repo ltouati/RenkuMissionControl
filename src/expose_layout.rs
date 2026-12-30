@@ -327,6 +327,48 @@ pub fn navigate_slots(
     best.map(|(idx, _)| idx).or(Some(cur_idx))
 }
 
+/// Computes an aspect-preserving Quick-Zoom peek rectangle centered inside
+/// `viewport` (below the workspace strip and above the bottom hint pill) so
+/// pressing `Space` zooms a window card up to ~84% of the viewport for clear
+/// inspection without overlapping the workspace strip or footer hint.
+#[must_use]
+pub fn solve_quick_zoom_rect(preview_w: f32, preview_h: f32, viewport: Rect) -> Rect {
+    let vp_w = if viewport.w.is_finite() {
+        viewport.w.max(120.0)
+    } else {
+        1280.0
+    };
+    let vp_h = if viewport.h.is_finite() {
+        viewport.h.max(120.0)
+    } else {
+        720.0
+    };
+    let vp_x = if viewport.x.is_finite() { viewport.x } else { 0.0 };
+    let vp_y = if viewport.y.is_finite() { viewport.y } else { 0.0 };
+
+    let pad_x = 32.0f32.min(vp_w * 0.08);
+    let pad_y = 28.0f32.min(vp_h * 0.08);
+    let max_w = ((vp_w - pad_x * 2.0).max(80.0)).min(vp_w * 0.86);
+    let max_h = ((vp_h - pad_y * 2.0 - 32.0).max(80.0)).min(vp_h * 0.84);
+
+    let (src_w, src_h) = if preview_w.is_finite()
+        && preview_h.is_finite()
+        && preview_w > 1.0
+        && preview_h > 1.0
+    {
+        (preview_w, preview_h)
+    } else {
+        (16.0, 10.0)
+    };
+
+    let scale = (max_w / src_w).min(max_h / src_h);
+    let w = (src_w * scale).clamp(80.0, max_w).round();
+    let h = (src_h * scale).clamp(60.0, max_h).round();
+    let x = (vp_x + (vp_w - w) * 0.5).round();
+    let y = (vp_y + (vp_h - 24.0 - h).max(0.0) * 0.5).round();
+    Rect::new(x, y, w, h)
+}
+
 /// Returns slot indices sorted back-to-front matching the desktop stacking
 /// order (`desktop_front_to_back_tokens`, index 0 = frontmost), optionally
 /// lifting `top_token` (e.g. hovered, dragged, or exiting-to-focus window) so
@@ -497,5 +539,25 @@ mod tests {
         let lifted = sort_slots_for_paint(&slots, &front_to_back, Some(20));
         let lifted_tokens: Vec<i32> = lifted.iter().map(|&i| slots[i].token).collect();
         assert_eq!(lifted_tokens, vec![10, 30, 20]);
+    }
+
+    #[test]
+    fn solve_quick_zoom_rect_centers_preserves_aspect_and_guards_invalid_inputs() {
+        let vp = Rect::new(0.0, 112.0, 1920.0, 932.0);
+        let r = solve_quick_zoom_rect(1200.0, 800.0, vp);
+        assert!(r.x >= vp.x && r.y >= vp.y);
+        assert!(r.right() <= vp.right() && r.bottom() <= vp.bottom());
+        assert!(r.w > 900.0 && r.h > 600.0, "zoomed card should fill ~84% viewport: {r:?}");
+        let aspect = r.w / r.h;
+        assert!((aspect - 1.5).abs() < 0.03, "aspect must stay ~1.5, got {aspect}");
+
+        // Portrait window stays tall & centered without overflowing vertically
+        let port = solve_quick_zoom_rect(400.0, 900.0, vp);
+        assert!(port.bottom() <= vp.bottom());
+        assert!(port.h > port.w);
+
+        // Non-finite / zero dims fall back cleanly to valid finite rect
+        let safe = solve_quick_zoom_rect(f32::NAN, 0.0, vp);
+        assert!(safe.w.is_finite() && safe.h.is_finite() && safe.w >= 80.0 && safe.h >= 60.0);
     }
 }

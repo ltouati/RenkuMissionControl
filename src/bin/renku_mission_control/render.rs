@@ -631,7 +631,7 @@ impl MissionControlView {
                 focus_token
             }
             TimelinePhase::Entering => None,
-            TimelinePhase::Open => dragging_token.or(self.hovered_token).or_else(|| {
+            TimelinePhase::Open => self.quick_zoom_token.or(dragging_token).or(self.hovered_token).or_else(|| {
                 self.selected_idx
                     .and_then(|i| self.slots.get(i))
                     .map(|s| s.token)
@@ -640,24 +640,50 @@ impl MissionControlView {
         let paint_order = sort_slots_for_paint(&self.slots, &front_to_back_tokens, top_token);
         let highlight_alpha = self.pose.morph_t.clamp(0.0, 1.0);
 
-        let mut elements = Vec::with_capacity(self.slots.len());
+        let mut elements = Vec::with_capacity(self.slots.len() + 1);
         for idx in paint_order {
             let slot = &self.slots[idx];
             let token = slot.token;
             let Some(vis) = self.visuals.get(&token) else {
                 continue;
             };
+            let is_zoomed = self.quick_zoom_token == Some(token);
             let is_selected = self.selected_idx == Some(idx);
             let is_hovered = self.hovered_token == Some(token);
-            let is_highlighted = (is_hovered || is_selected) && highlight_alpha > 0.02;
+            let is_highlighted = (is_zoomed || is_hovered || is_selected) && highlight_alpha > 0.02;
             let is_dragged_source = dragging_token == Some(token);
+
+            if is_zoomed && !self.live_compositor_zoom && self.pose.phase == TimelinePhase::Open {
+                elements.push(
+                    div()
+                        .id("mc-quick-zoom-scrim")
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(self.strip_layout.strip_rect.h))
+                        .w(px(self.metrics.screen.w))
+                        .h(px((self.metrics.screen.h - self.strip_layout.strip_rect.h).max(1.0)))
+                        .bg(rgba(0x0000_0078))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_quick_zoom(cx);
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
 
             // Keyframe-eased rect morph between desktop frame and Exposé slot!
             let base_rect = interpolate_rect(slot.desktop_rect, slot.slot_rect, self.pose.morph_t);
 
             // Unified spring scale target for hover / keyboard-focus lift and
             // smooth AnimRect slot reflow while Mission Control is open!
-            let hover_target: f32 = if is_dragged_source {
+            // In live compositor zoom mode, keep card frames 1:1 with the
+            // compositor-scaled live windows so borders align pixel-exactly.
+            let hover_target: f32 = if self.live_compositor_zoom {
+                1.0
+            } else if is_dragged_source {
                 0.94
             } else if is_hovered {
                 1.028
@@ -681,8 +707,34 @@ impl MissionControlView {
             let preview_for_drag = vis.preview.clone();
             let pw_for_drag = vis.preview_w;
             let ph_for_drag = vis.preview_h;
+            let active_preview = if is_zoomed {
+                self.quick_zoom_hires
+                    .as_ref()
+                    .filter(|(t, _)| *t == token)
+                    .map(|(_, img)| img.clone())
+                    .or_else(|| vis.preview.clone())
+            } else {
+                vis.preview.clone()
+            };
 
-            let card_body: gpui::AnyElement = if let Some(preview_img) = vis.preview.clone() {
+            let card_body: gpui::AnyElement = if self.live_compositor_zoom && !vis.info.is_minimized
+            {
+                // Live compositor zoom mode: the real desktop window renders
+                // directly beneath our transparent overlay at 60 FPS — draw
+                // ONLY the crisp golden selection/hover/zoom highlight frame!
+                div()
+                    .relative()
+                    .w_full()
+                    .h_full()
+                    .rounded(px(3.0 * highlight_alpha))
+                    .border(px(if is_highlighted { 2.5 } else { 0.0 }))
+                    .border_color(if is_highlighted {
+                        rgba(rgb_alpha(HAIKU_GOLD_HEX, highlight_alpha))
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .into_any_element()
+            } else if let Some(preview_img) = active_preview {
                 div()
                     .relative()
                     .w_full()
@@ -780,16 +832,23 @@ impl MissionControlView {
                     .child(SharedString::from(title)),
             );
 
-            let pill_holder = div()
-                .absolute()
-                .left(px(-24.0))
-                .right(px(-24.0))
-                .bottom(px(-32.0 - self.pose.pill_offset_y))
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(pill);
+            let show_pill = self.quick_zoom_token.is_none() || is_zoomed;
+            let pill_holder = if show_pill {
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(-24.0))
+                        .right(px(-24.0))
+                        .bottom(px(-32.0 - self.pose.pill_offset_y))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(pill),
+                )
+            } else {
+                None
+            };
 
             let token_id = u64::from(token as u32);
             let card_el = div()
@@ -798,6 +857,9 @@ impl MissionControlView {
                 .absolute()
                 .opacity(if is_dragged_source { 0.35 } else { 1.0 })
                 .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if this.quick_zoom_token.is_some() && this.quick_zoom_token != Some(token) {
+                        return;
+                    }
                     if *hovering {
                         this.hovered_token = Some(token);
                         this.selected_idx = Some(idx);
@@ -810,6 +872,12 @@ impl MissionControlView {
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
+                        if this.quick_zoom_token.is_some()
+                            && this.quick_zoom_token != Some(token)
+                        {
+                            this.clear_quick_zoom(cx);
+                            return;
+                        }
                         let sx: f32 = ev.position.x.into();
                         let sy: f32 = ev.position.y.into();
                         this.selected_idx = Some(idx);
@@ -832,7 +900,7 @@ impl MissionControlView {
                     }),
                 )
                 .child(card_body)
-                .child(pill_holder);
+                .children(pill_holder);
 
             let card = if self.timeline.is_animating()
                 || is_sliding
@@ -850,9 +918,14 @@ impl MissionControlView {
                     .opacity(if is_dragged_source { 0.35 } else { slide_alpha })
                     .into_any_element()
             } else {
-                // Smooth spring reflow across Exposé slot changes (e.g., after
-                // dragging a window to another workspace) unified with hover lift.
-                let target_r = scaled_card_rect(base_rect, hover_target);
+                // Smooth spring reflow across Exposé slot changes, hover lift,
+                // and Spacebar Quick-Zoom peek (~84% viewport enlargement).
+                let target_r = if is_zoomed {
+                    self.quick_zoom_rect(token)
+                        .unwrap_or_else(|| scaled_card_rect(base_rect, hover_target))
+                } else {
+                    scaled_card_rect(base_rect, hover_target)
+                };
                 let target_anim = AnimRect::new(target_r.x, target_r.y, target_r.w, target_r.h);
                 let card_motion = if self.reduce_motion {
                     Motion::instant()
@@ -1044,8 +1117,11 @@ impl Render for MissionControlView {
         let is_dragging = self.drag.as_ref().is_some_and(|d| d.active);
         let hint_text = if is_dragging {
             self.catalog.tr("Drop on a workspace to move")
+        } else if self.quick_zoom_token.is_some() {
+            self.catalog.tr("Space or Esc to zoom out · Enter to switch")
         } else {
-            self.catalog.tr("Click a window to switch · Esc to close")
+            self.catalog
+                .tr("Click a window to switch · Space to zoom · Esc to close")
         };
 
         let sw = self.metrics.screen.w;
@@ -1063,7 +1139,7 @@ impl Render for MissionControlView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(SPACE_BACKDROP_HEX))
+            .when(!self.live_compositor_zoom, |d| d.bg(rgb(SPACE_BACKDROP_HEX)))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1071,8 +1147,11 @@ impl Render for MissionControlView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    // Clicking the empty desktop backdrop smoothly dismisses Mission Control.
-                    if this.drag.is_none() {
+                    // Clicking the empty desktop backdrop closes Quick-Zoom first,
+                    // or smoothly dismisses Mission Control when in grid mode.
+                    if this.quick_zoom_token.is_some() {
+                        this.clear_quick_zoom(cx);
+                    } else if this.drag.is_none() {
                         this.begin_exit(None, window, cx);
                     }
                 }),
@@ -1100,35 +1179,38 @@ impl Render for MissionControlView {
             pane
         };
 
-        if let Some(slide) = &self.slide {
-            if slide.pose.is_bouncing {
-                root = root.child(make_bg_pane(
-                    slide.pose.outgoing_dx,
-                    slide.pose.outgoing_dy,
-                    active_bg_rgb,
-                    active_wp,
-                ));
+        if !self.live_compositor_zoom {
+            if let Some(slide) = &self.slide {
+                if slide.pose.is_bouncing {
+                    root = root.child(make_bg_pane(
+                        slide.pose.outgoing_dx,
+                        slide.pose.outgoing_dy,
+                        active_bg_rgb,
+                        active_wp,
+                    ));
+                } else {
+                    root = root.child(make_bg_pane(
+                        slide.pose.outgoing_dx,
+                        slide.pose.outgoing_dy,
+                        slide.outgoing_bg_rgb,
+                        slide.outgoing_wallpaper.clone(),
+                    ));
+                    root = root.child(make_bg_pane(
+                        slide.pose.incoming_dx,
+                        slide.pose.incoming_dy,
+                        active_bg_rgb,
+                        active_wp,
+                    ));
+                }
             } else {
-                root = root.child(make_bg_pane(
-                    slide.pose.outgoing_dx,
-                    slide.pose.outgoing_dy,
-                    slide.outgoing_bg_rgb,
-                    slide.outgoing_wallpaper.clone(),
-                ));
-                root = root.child(make_bg_pane(
-                    slide.pose.incoming_dx,
-                    slide.pose.incoming_dy,
-                    active_bg_rgb,
-                    active_wp,
-                ));
+                root = root.child(make_bg_pane(0.0, 0.0, active_bg_rgb, active_wp));
             }
-        } else {
-            root = root.child(make_bg_pane(0.0, 0.0, active_bg_rgb, active_wp));
         }
 
         // Smoothly dissolve the real Deskbar out on open and back in on close
         // so Frame 0 and final close frame match the live desktop pixel-for-pixel.
-        if self.slide.is_none()
+        if !self.live_compositor_zoom
+            && self.slide.is_none()
             && let Some((db_img, db_rect)) = &self.deskbar
         {
             let db_alpha = (1.0 - self.pose.morph_t).clamp(0.0, 1.0);
@@ -1177,12 +1259,22 @@ impl Render for MissionControlView {
         // Top workspace strip (slides down smoothly from top edge)
         root = root.child(self.render_workspace_strip(cx));
 
-        // Subtle bottom navigation/drag hint pill
+        // Subtle bottom navigation/drag hint pill (lifted above a bottom Deskbar
+        // in live compositor zoom mode so it never overlaps Deskbar icons).
+        let hint_bottom = if self.live_compositor_zoom
+            && let Some(db) = self.metrics.deskbar
+            && db.y + db.h >= self.metrics.screen.h - 8.0
+            && db.h < 120.0
+        {
+            db.h + 8.0
+        } else {
+            10.0
+        };
         root = root.child(
             div()
                 .absolute()
                 .left(px(0.0))
-                .bottom(px(10.0))
+                .bottom(px(hint_bottom))
                 .w(px(self.metrics.screen.w))
                 .flex()
                 .items_center()

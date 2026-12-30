@@ -10,5 +10,7 @@ Open an application or switch workspaces above.	MissionControl		Open an applicat
 Minimized	MissionControl		Minimized
 Untitled Window	MissionControl		Untitled Window
 Click a window to switch · Esc to close	MissionControl		Click a window to switch · Esc to close
+Click a window to switch · Space to zoom · Esc to close	MissionControl		Click a window to switch · Space to zoom · Esc to close
+Space or Esc to zoom out · Enter to switch	MissionControl		Space or Esc to zoom out · Enter to switch
 Columns	MissionControl		Columns
 Rows	MissionControl		Rows

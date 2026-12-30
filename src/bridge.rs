@@ -48,6 +48,18 @@ mod abi {
     use std::ffi::c_char;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct RenkuMcWindowTransform {
+        pub token: i32,
+        pub left: f32,
+        pub top: f32,
+        pub right: f32,
+        pub bottom: f32,
+        pub alpha: u8,
+        pub z_order: i32,
+    }
+
+    #[repr(C)]
     #[derive(Default)]
     pub struct McDesktopMetrics {
         pub screen_w: f32,
@@ -201,12 +213,20 @@ mod ffi {
         pub fn renku_mc_poll_workspace_switch(out_dx: *mut i32, out_dy: *mut i32) -> i32;
         pub fn renku_mc_poll_dismiss() -> i32;
         pub fn renku_mc_poll_quit() -> i32;
+        pub fn renku_mc_poll_quick_zoom() -> i32;
         pub fn renku_mc_is_team_mission_control(team: i32) -> i32;
         pub fn renku_mc_send_dismiss_to_running(team_hint: i32) -> i32;
         pub fn renku_mc_send_quit_to_running(team_hint: i32) -> i32;
+        pub fn renku_mc_send_quick_zoom_to_running(team_hint: i32) -> i32;
         pub fn renku_mc_send_workspace_switch_to_running(dx: i32, dy: i32) -> i32;
         pub fn renku_mc_has_native_workspace_transition() -> i32;
         pub fn renku_mc_bounce_workspace_edge(dx: i32, dy: i32) -> i32;
+        pub fn renku_mc_has_window_transforms() -> i32;
+        pub fn renku_mc_set_window_transforms(
+            items: *const super::abi::RenkuMcWindowTransform,
+            count: i32,
+            duration_ms: u32,
+        ) -> i32;
         pub fn renku_mc_capture_screen_scaled(
             max_w: i32,
             max_h: i32,
@@ -969,6 +989,18 @@ pub fn poll_quit_ipc() -> bool {
     }
 }
 
+pub fn poll_quick_zoom_ipc() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: atomic flag exchange.
+        unsafe { ffi::renku_mc_poll_quick_zoom() != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
 pub fn send_dismiss_to_running(team_hint: Option<i32>) -> bool {
     #[cfg(target_os = "haiku")]
     {
@@ -987,6 +1019,19 @@ pub fn send_quit_to_running(team_hint: Option<i32>) -> bool {
     {
         // SAFETY: sends BMessage('MCqt') via BMessenger to verified Exposé team.
         unsafe { ffi::renku_mc_send_quit_to_running(team_hint.unwrap_or(-1)) != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = team_hint;
+        false
+    }
+}
+
+pub fn send_quick_zoom_to_running(team_hint: Option<i32>) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: sends BMessage('MCqz') via BMessenger to verified Exposé team.
+        unsafe { ffi::renku_mc_send_quick_zoom_to_running(team_hint.unwrap_or(-1)) != 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -1031,6 +1076,74 @@ pub fn bounce_workspace_edge(dx: i32, dy: i32) -> bool {
         let _ = (dx, dy);
         false
     }
+}
+
+/// Target transform for a single live desktop window inside the `app_server`
+/// Compositor (`AS_SET_WINDOW_TRANSFORMS`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowTransformSpec {
+    pub token: i32,
+    pub target: Rect,
+    pub alpha: u8,
+    pub z_order: i32,
+}
+
+/// Converts a `Rect` (origin + width/height) to Haiku inclusive `BRect` edges.
+#[must_use]
+pub fn rect_to_inclusive_edges(r: Rect) -> (f32, f32, f32, f32) {
+    let left = r.x.round();
+    let top = r.y.round();
+    let right = (r.x + r.w.max(4.0) - 1.0).round();
+    let bottom = (r.y + r.h.max(4.0) - 1.0).round();
+    (left, top, right, bottom)
+}
+
+pub fn has_window_transforms() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: runtime dlsym + no-op probe against app_server.
+        unsafe { ffi::renku_mc_has_window_transforms() != 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn set_window_transforms(specs: &[WindowTransformSpec], duration_ms: u32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let count = specs.len().min(64);
+        let mut raw = Vec::with_capacity(count);
+        for spec in specs.iter().take(count) {
+            let (left, top, right, bottom) = rect_to_inclusive_edges(spec.target);
+            raw.push(abi::RenkuMcWindowTransform {
+                token: spec.token,
+                left,
+                top,
+                right,
+                bottom,
+                alpha: spec.alpha,
+                z_order: spec.z_order,
+            });
+        }
+        let ptr = if raw.is_empty() {
+            std::ptr::null()
+        } else {
+            raw.as_ptr()
+        };
+        // SAFETY: `raw` lives for the full FFI call and `count <= 64`.
+        unsafe { ffi::renku_mc_set_window_transforms(ptr, count as i32, duration_ms) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (specs, duration_ms);
+        false
+    }
+}
+
+pub fn clear_window_transforms(duration_ms: u32) -> bool {
+    set_window_transforms(&[], duration_ms)
 }
 
 pub fn capture_screen_scaled(max_w: u32, max_h: u32) -> Option<PreviewImage> {
@@ -1166,5 +1279,17 @@ mod tests {
         assert_eq!(validated_bgra_len(-1, 50, 100_000), None);
         assert_eq!(validated_bgra_len(5000, 10, usize::MAX), None);
         assert_eq!(validated_bgra_len(i32::MAX, i32::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn rect_to_inclusive_edges_maps_width_height_to_haiku_brect() {
+        assert_eq!(
+            rect_to_inclusive_edges(Rect::new(10.0, 20.0, 400.0, 300.0)),
+            (10.0, 20.0, 409.0, 319.0)
+        );
+        assert_eq!(
+            rect_to_inclusive_edges(Rect::new(5.0, 6.0, 0.0, 1.0)),
+            (5.0, 6.0, 8.0, 9.0)
+        );
     }
 }

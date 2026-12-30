@@ -169,6 +169,7 @@ pub struct InitialSnapshot {
 pub fn capture_daemon_warmup_snapshot(
     grid_override: Option<WorkspaceGrid>,
     initial_workspace: Option<usize>,
+    live_compositor_zoom: bool,
 ) -> InitialSnapshot {
     let metrics = bridge::query_desktop_metrics();
     let (live_grid, live_active) = bridge::workspace_layout();
@@ -178,13 +179,17 @@ pub fn capture_daemon_warmup_snapshot(
         .filter(|&w| w < workspace_count)
         .unwrap_or_else(|| live_active.min(workspace_count.saturating_sub(1)));
 
-    // Pre-cache the Desktop wallpaper once while starting hidden so the very
-    // first F3 press opens with zero 5.18M-pixel CPU downscale, while leaving
-    // keep_window_previews(false) during standby.
-    let wallpaper = bridge::capture_special_window(false, 1280, 800)
-        .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
-    let deskbar = bridge::capture_special_window(true, 1280, 120)
-        .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+    // In live compositor zoom mode, the real Tracker Desktop wallpaper shines
+    // directly through our transparent GPUI chrome — zero screenshot needed!
+    let (wallpaper, deskbar) = if live_compositor_zoom {
+        (None, None)
+    } else {
+        let wp = bridge::capture_special_window(false, 1280, 800)
+            .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
+        let db = bridge::capture_special_window(true, 1280, 120)
+            .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+        (wp, db)
+    };
 
     InitialSnapshot {
         metrics,
@@ -200,6 +205,7 @@ pub fn capture_daemon_warmup_snapshot(
 pub fn capture_initial_snapshot(
     grid_override: Option<WorkspaceGrid>,
     initial_workspace: Option<usize>,
+    live_compositor_zoom: bool,
 ) -> InitialSnapshot {
     let metrics = bridge::query_desktop_metrics();
     let (live_grid, live_active) = bridge::workspace_layout();
@@ -208,22 +214,26 @@ pub fn capture_initial_snapshot(
     let active_workspace = initial_workspace
         .filter(|&w| w < workspace_count)
         .unwrap_or_else(|| live_active.min(workspace_count.saturating_sub(1)));
-    bridge::keep_window_previews(true);
 
-    // Capture the live Tracker "Desktop" wallpaper and Deskbar BEFORE our
-    // overlay opens so Mission Control keeps the user's real background as-is
-    // and Frame 0 matches the live desktop pixel-for-pixel with zero flash.
-    let wallpaper = bridge::capture_special_window(false, 1280, 800)
-        .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
-    let deskbar = bridge::capture_special_window(true, 1280, 120)
-        .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+    let (wallpaper, deskbar) = if live_compositor_zoom {
+        (None, None)
+    } else {
+        bridge::keep_window_previews(true);
+        let wp = bridge::capture_special_window(false, 1280, 800)
+            .and_then(|(c, _)| bgra_to_render_image(c.width, c.height, c.bgra));
+        let db = bridge::capture_special_window(true, 1280, 120)
+            .and_then(|(c, r)| bgra_to_render_image(c.width, c.height, c.bgra).map(|i| (i, r)));
+        (wp, db)
+    };
 
     let mut windows_by_ws: Vec<Vec<NativeWindowInfo>> = Vec::with_capacity(workspace_count);
     let mut visuals: HashMap<i32, WindowVisual> = HashMap::new();
     let mut team_icons: HashMap<i32, Option<Arc<RenderImage>>> = HashMap::new();
-    // Reuse a single offscreen BBitmap session across all initial active-workspace
-    // captures instead of allocating & registering a new kernel area per window.
-    let mut capture_session = bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H);
+    let mut capture_session = if live_compositor_zoom {
+        None
+    } else {
+        Some(bridge::PreviewCaptureSession::new(PREVIEW_MAX_W, PREVIEW_MAX_H))
+    };
 
     for ws in 0..workspace_count {
         let list = if ws < live_grid.total() {
@@ -236,9 +246,6 @@ pub fn capture_initial_snapshot(
             if visuals.contains_key(&win.token) {
                 continue;
             }
-            // Load team icons eagerly only for the active workspace so off-workspace
-            // apps never stall launch on BRoster/BFS icon reads; other workspaces
-            // populate previews and icons lazily in finish_workspace_switch().
             let icon = if is_active_ws {
                 team_icons
                     .entry(win.team)
@@ -251,11 +258,9 @@ pub fn capture_initial_snapshot(
                 None
             };
 
-            // Eagerly capture live previews only for the active workspace so
-            // launch stays instant and Frame-1 atlas uploads remain minimal;
-            // other workspaces capture lazily on switch_workspace().
             let (preview, pw, ph, preview_hash) = if is_active_ws
-                && let Some(cap) = capture_session.capture(win.token)
+                && let Some(session) = capture_session.as_mut()
+                && let Some(cap) = session.capture(win.token)
             {
                 let w = cap.width as f32;
                 let h = cap.height as f32;
@@ -312,6 +317,7 @@ pub struct MissionControlConfig {
     pub grid_override: Option<WorkspaceGrid>,
     pub resident_mode: bool,
     pub start_hidden: bool,
+    pub live_compositor_zoom: bool,
 }
 
 pub fn reanchor_deskbar_for_screen(

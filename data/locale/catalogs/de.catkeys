@@ -10,5 +10,7 @@ Open an application or switch workspaces above.	MissionControl		Öffnen Sie eine
 Minimized	MissionControl		Minimiert
 Untitled Window	MissionControl		Unbenanntes Fenster
 Click a window to switch · Esc to close	MissionControl		Fenster anklicken · Esc zum Schließen
+Click a window to switch · Space to zoom · Esc to close	MissionControl		Fenster anklicken · Leertaste zum Zoomen · Esc zum Schließen
+Space or Esc to zoom out · Enter to switch	MissionControl		Leertaste oder Esc zum Verkleinern · Eingabe zum Wechseln
 Columns	MissionControl		Spalten
 Rows	MissionControl		Zeilen

@@ -87,6 +87,15 @@ case_expose_3x2_mcsw_and_mctg_toggle_ipc() {
   ! grep -q '\[mc-trace\] f=2 .*morph=0\.000' /tmp/mc_3x2.log
   grep -q 'phase=Open' /tmp/mc_3x2.log
 
+  # Route 'MCqz' Quick-Zoom peek IPC -> enlarges selected window card, then toggles back to grid
+  /boot/system/apps/MissionControl --quick-zoom
+  sleep 0.8
+  kill -0 "$MC_PID"
+  e2e_screenshot mc_quick_zoom
+  /boot/system/apps/MissionControl --quick-zoom
+  sleep 0.6
+  kill -0 "$MC_PID"
+
   # Route 'MCsw' workspace switch IPC into live overlay
   /boot/system/apps/MissionControl --switch-workspace right
   sleep 1
