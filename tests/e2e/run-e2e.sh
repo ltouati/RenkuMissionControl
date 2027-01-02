@@ -13,6 +13,10 @@ case_symlink_shortcuts_and_cli_validation() {
   test -x /boot/system/bin/renku-mission-control
   test -x /boot/system/bin/mc-toggle
 
+  HELP_OUT="$(/boot/system/apps/MissionControl --help)"
+  echo "$HELP_OUT" | grep -q "Usage:"
+  /boot/system/apps/MissionControl -h >/dev/null
+
   SC_OUT="$(/boot/system/apps/MissionControl --install-shortcuts)"
   echo "$SC_OUT"
   test -s "$SC_FILE"

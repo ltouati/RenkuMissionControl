@@ -29,9 +29,9 @@ use renku_mission_control::live_refresh::{
     LiveRefreshSchedule, LiveRefreshWorker, sampled_bgra_hash, should_capture_sync_on_wake,
 };
 use renku_mission_control::workspaces::{
-    StripDropTarget, SwitchDirection, WorkspaceGrid, WorkspaceStripLayout, compute_workspace_strip,
-    hit_test_strip_drop, shift_workspace_mask_after_removal, slide_vector_for_transition,
-    step_workspace,
+    StripDropTarget, SwitchDirection, WorkspaceGrid, WorkspaceStripLayout,
+    compute_workspace_strip_for_scale, hit_test_strip_drop, shift_workspace_mask_after_removal,
+    slide_vector_for_transition, step_workspace,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,12 +133,13 @@ impl MissionControlView {
             .filter(|&w| w < snapshot.grid.total())
             .unwrap_or(snapshot.active_workspace);
 
-        let initial_strip = compute_workspace_strip(
+        let initial_strip = compute_workspace_strip_for_scale(
             snapshot.metrics.screen.w,
             snapshot.metrics.screen.h,
             snapshot.grid,
             active_workspace,
             &[],
+            palette.font_scale(),
         );
         let timeline = if config.start_hidden {
             MissionTimeline::new_immediate(initial_strip.strip_rect.h, true)
@@ -627,27 +628,23 @@ impl MissionControlView {
     fn recompute_layouts(&mut self) {
         let sw = self.metrics.screen.w;
         let sh = self.metrics.screen.h;
+        let font_scale = self.palette.font_scale();
 
         let mini_lists: Vec<Vec<(Rect, bool)>> = self
             .windows_by_ws
             .iter()
             .map(|list| list.iter().map(|w| (w.frame, w.is_active)).collect())
             .collect();
-        self.strip_layout = compute_workspace_strip(
+        self.strip_layout = compute_workspace_strip_for_scale(
             sw,
             sh,
             self.grid,
             self.active_workspace,
             &mini_lists,
+            font_scale,
         );
 
-        let strip_h = self.strip_layout.strip_rect.h;
-        let viewport = Rect::new(
-            0.0,
-            strip_h,
-            sw,
-            (sh - strip_h - 36.0).max(200.0),
-        );
+        let viewport = self.expose_viewport();
         let ws_windows = self
             .windows_by_ws
             .get(self.active_workspace)
@@ -671,7 +668,7 @@ impl MissionControlView {
             })
             .collect();
 
-        self.slots = solve_expose_layout(&inputs, viewport, ExposeConfig::default());
+        self.slots = solve_expose_layout(&inputs, viewport, ExposeConfig::for_font_scale(font_scale));
         if let Some(sel) = self.selected_idx
             && sel >= self.slots.len()
         {
@@ -681,11 +678,12 @@ impl MissionControlView {
 
     pub fn expose_viewport(&self) -> Rect {
         let strip_h = self.strip_layout.strip_rect.h;
+        let hint_reserve_h = (36.0 * self.palette.font_scale()).round();
         Rect::new(
             0.0,
             strip_h,
             self.metrics.screen.w,
-            (self.metrics.screen.h - strip_h - 36.0).max(200.0),
+            (self.metrics.screen.h - strip_h - hint_reserve_h).max(200.0),
         )
     }
 
@@ -2780,6 +2778,151 @@ mod tests {
             .detach();
         });
         assert!(finished.get(), "highlight timing test did not run");
+    }
+
+    #[test]
+    fn hidpi_18pt_scales_strip_stepper_pills_and_interactive_buttons() {
+        use gpui::{
+            AppContext, Application, Bounds, Platform, WindowBounds, WindowOptions, point, px,
+            size,
+        };
+        use renku_mission_control::expose_layout::scaled_pill_metrics;
+        use renku_mission_control::workspaces::{
+            scaled_grid_controls_metrics, scaled_strip_metrics,
+        };
+
+        let w1 = make_window(10, 1 << 0, Rect::new(40.0, 80.0, 520.0, 360.0), true, "Terminal");
+        let w2 = make_window(20, 1 << 0, Rect::new(620.0, 80.0, 520.0, 360.0), false, "StyledEdit");
+        let w3 = make_window(30, 1 << 0, Rect::new(40.0, 460.0, 520.0, 320.0), false, "WebPositive");
+        let w4 = make_window(40, 1 << 0, Rect::new(620.0, 460.0, 520.0, 320.0), false, "Mail");
+        let snapshot = make_snapshot(
+            WorkspaceGrid::new(3, 1),
+            0,
+            vec![vec![w1, w2, w3, w4], vec![], vec![]],
+        );
+        let screen = snapshot.metrics.screen;
+
+        let plat = gpui_renku::RenkuPlatform::new_headless_software(8);
+        let plat_for_run = plat.clone();
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished_cb = finished.clone();
+
+        Application::with_platform(plat).run(move |cx| {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(screen.w), px(screen.h)));
+            let plat_for_view = plat_for_run.clone();
+            let open_task = plat_for_run.open_window_with_flags(
+                gpui_renku::WindowFlags(gpui_renku::WindowFlags::BORDERLESS.0),
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    let mut theme = HaikuTheme::dark();
+                    theme.plain_font_size = 18.0;
+                    let catalog = Catalog::for_locale("de");
+                    let cfg = MissionControlConfig {
+                        platform: plat_for_view,
+                        force_dark: Some(true),
+                        reduce_motion: true,
+                        initial_workspace: None,
+                        grid_override: Some(WorkspaceGrid::new(3, 1)),
+                        resident_mode: false,
+                        start_hidden: false,
+                        live_compositor_zoom: false,
+                    };
+                    cx.new(|cx| MissionControlView::new(snapshot, theme, catalog, cfg, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.expect("18pt window must open");
+                let any_win: gpui::AnyWindowHandle = handle.into();
+                let draw = |cx: &mut gpui::AsyncApp| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+                };
+                let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                    });
+                };
+
+                let _ = handle.update(cx, |v, _, _| settle_open(v));
+                draw(cx);
+
+                // 1. Verify 18pt font_scale (1.5x) scales strip, label_h, and pill reserves.
+                let expected_strip = scaled_strip_metrics(1.5);
+                let expected_gc = scaled_grid_controls_metrics(1.5);
+                let expected_pill = scaled_pill_metrics(1.5);
+                let _ = handle.update(cx, |v, _, _| {
+                    assert!((v.palette.font_scale() - 1.5).abs() < 0.001);
+                    assert_eq!(v.strip_layout.strip_rect.h, expected_strip.strip_height);
+                    assert_eq!(v.strip_layout.label_h, expected_strip.label_h_single);
+                    assert!(!v.strip_layout.compact_labels);
+                    assert_eq!(v.slots.len(), 4);
+                    let vp = v.expose_viewport();
+                    for s in &v.slots {
+                        assert!(
+                            s.slot_rect.bottom() + expected_pill.label_reserve_h <= vp.bottom(),
+                            "18pt pill must stay above bottom hint"
+                        );
+                    }
+                });
+
+                // 2. Hover + button (tooltip wired) and click it -> adds column (3x1 -> 4x1).
+                let add_rect = handle
+                    .update(cx, |v, _, _| v.strip_layout.add_button_rect.unwrap())
+                    .unwrap();
+                dispatch(cx, mouse_move(None, add_rect.cx(), add_rect.cy()));
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, add_rect.cx(), add_rect.cy()));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.grid).unwrap(),
+                    WorkspaceGrid::new(4, 1)
+                );
+                draw(cx);
+
+                // 3. Hover empty workspace 1 -> click scaled mc-ws-close (tooltip wired) -> 3x1.
+                let ws1_rect = handle
+                    .update(cx, |v, _, _| v.strip_layout.tiles[1].rect)
+                    .unwrap();
+                dispatch(cx, mouse_move(None, ws1_rect.cx(), ws1_rect.cy()));
+                draw(cx);
+                let close_x = ws1_rect.right() - 3.0 - expected_strip.close_btn_size * 0.5;
+                let close_y = ws1_rect.y + 3.0 + expected_strip.close_btn_size * 0.5;
+                dispatch(cx, mouse_move(None, close_x, close_y));
+                draw(cx);
+                dispatch(cx, mouse_down(MouseButton::Left, close_x, close_y));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.grid).unwrap(),
+                    WorkspaceGrid::new(3, 1)
+                );
+                draw(cx);
+
+                // 4. Click scaled mc-cols-plus inside the 18pt grid stepper -> 4x1.
+                let (plus_x, cols_y) = handle
+                    .update(cx, |v, _, _| {
+                        let sw = v.metrics.screen.w;
+                        let strip_h = v.strip_layout.strip_rect.h;
+                        let top_y = ((strip_h - expected_gc.panel_h) * 0.5).max(8.0);
+                        let px_x = sw - 16.0 - expected_gc.pad_x - expected_gc.btn_size * 0.5;
+                        let cy = top_y + expected_gc.pad_y + expected_gc.btn_size * 0.5;
+                        (px_x, cy)
+                    })
+                    .unwrap();
+                dispatch(cx, mouse_down(MouseButton::Left, plus_x, cols_y));
+                assert_eq!(
+                    handle.update(cx, |v, _, _| v.grid).unwrap(),
+                    WorkspaceGrid::new(4, 1)
+                );
+
+                finished_cb.set(true);
+                plat_for_run.quit();
+            })
+            .detach();
+        });
+        assert!(finished.get(), "18pt HiDPI interaction test did not run");
     }
 }
 

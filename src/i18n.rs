@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use renku_kit::{read_bounded_file_nofollow, safe_locale_code, user_home_dir};
+use renku_kit::{detect_system_locale, read_bounded_file_nofollow, safe_locale_code, user_home_dir};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -23,29 +23,18 @@ pub struct Catalog {
     entries: HashMap<String, String>,
 }
 
-fn resolve_posix_locale(
-    lc_all: Option<&str>,
-    lc_messages: Option<&str>,
-    lang: Option<&str>,
-) -> String {
-    lc_all
-        .filter(|s| !s.is_empty())
-        .or_else(|| lc_messages.filter(|s| !s.is_empty()))
-        .or_else(|| lang.filter(|s| !s.is_empty()))
-        .unwrap_or("en_US.UTF-8")
-        .to_string()
-}
-
 impl Catalog {
+    /// Detects the active UI locale using `renku_kit::detect_system_locale`
+    /// (`LC_ALL` -> `LC_MESSAGES` -> `LANG` -> Haiku `HMF1` `Locale settings` -> `"en"`).
     pub fn from_system_locale() -> Self {
-        let lc_all = std::env::var("LC_ALL").ok();
-        let lc_messages = std::env::var("LC_MESSAGES").ok();
-        let lang = std::env::var("LANG").ok();
-        let locale = resolve_posix_locale(
-            lc_all.as_deref(),
-            lc_messages.as_deref(),
-            lang.as_deref(),
-        );
+        Self::from_system_locale_with_override(None)
+    }
+
+    /// Loads the catalog for `override_code` when non-empty, otherwise detects
+    /// the system locale via `renku_kit::detect_system_locale` (including
+    /// Haiku's `HMF1` `Locale settings` when POSIX `LC_*`/`LANG` are unset).
+    pub fn from_system_locale_with_override(override_code: Option<&str>) -> Self {
+        let locale = detect_system_locale(override_code);
         Self::for_locale(&locale)
     }
 
@@ -155,19 +144,59 @@ mod tests {
         assert_eq!(cat.locale, "en");
         let cat2 = Catalog::for_locale("fr_FR.UTF-8");
         assert_eq!(cat2.locale, "fr");
-        // Regression for MC-M6: POSIX LC_ALL > LC_MESSAGES > LANG, skipping empty vars
+    }
+
+    #[test]
+    fn system_locale_detection_honors_overrides_and_haiku_hmf1_locale_settings() {
+        // Override resolution through renku_kit::detect_system_locale (BCP-47, POSIX, traversal).
         assert_eq!(
-            resolve_posix_locale(Some("de_DE.UTF-8"), Some("fr_FR.UTF-8"), Some("es_ES.UTF-8")),
-            "de_DE.UTF-8"
+            Catalog::from_system_locale_with_override(Some("fr-FR")).workspace_label(1),
+            "Espace 1"
         );
         assert_eq!(
-            resolve_posix_locale(Some(""), Some("fr_FR.UTF-8"), Some("es_ES.UTF-8")),
-            "fr_FR.UTF-8"
+            Catalog::from_system_locale_with_override(Some("de_DE.UTF-8")).workspace_label(1),
+            "Arbeitsfläche 1"
         );
         assert_eq!(
-            resolve_posix_locale(Some(""), Some(""), Some("ja_JP.UTF-8")),
-            "ja_JP.UTF-8"
+            Catalog::from_system_locale_with_override(Some("ja_JP.UTF-8")).workspace_label(1),
+            "ワークスペース 1"
         );
-        assert_eq!(resolve_posix_locale(Some(""), None, Some("")), "en_US.UTF-8");
+        assert_eq!(
+            Catalog::from_system_locale_with_override(Some("../../etc/passwd")).locale,
+            "en"
+        );
+
+        // System locale detection always yields a safe 2-3 lowercase ASCII locale code.
+        let sys = Catalog::from_system_locale();
+        assert!((2..=3).contains(&sys.locale.len()));
+        assert!(sys.locale.bytes().all(|b| b.is_ascii_lowercase()));
+
+        // Haiku flattened BMessage (HMF1) Locale settings parsing feeds directly into Catalog.
+        for (tag, expected_ws, expected_add, expected_rm) in [
+            ("fr_FR", "Espace 1", "Ajouter un espace", "Supprimer l'espace"),
+            (
+                "de_DE",
+                "Arbeitsfläche 1",
+                "Arbeitsfläche hinzufügen",
+                "Arbeitsfläche entfernen",
+            ),
+            ("es_ES", "Espacio 1", "Añadir espacio", "Eliminar espacio"),
+            (
+                "ja_JP",
+                "ワークスペース 1",
+                "ワークスペースを追加",
+                "ワークスペースを削除",
+            ),
+        ] {
+            let mut hmf1 = b"HMF1\x00\x00\x00\x00\x00\x00\x00\x00language\0\x00\x00".to_vec();
+            hmf1.extend_from_slice(tag.as_bytes());
+            hmf1.push(0);
+            let detected = renku_kit::parse_haiku_locale_settings(&hmf1)
+                .expect("valid HMF1 Locale settings must parse");
+            let cat = Catalog::for_locale(&detected);
+            assert_eq!(cat.workspace_label(1), expected_ws);
+            assert_eq!(cat.tr("Add Workspace"), expected_add);
+            assert_eq!(cat.tr("Remove Workspace"), expected_rm);
+        }
     }
 }

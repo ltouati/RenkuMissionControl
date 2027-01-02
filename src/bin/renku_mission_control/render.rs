@@ -5,13 +5,13 @@
 //! controls, live Exposé cards, sliding transitions, and drag ghost).
 
 use crate::types::{
-    DragState, HAIKU_GOLD_HEX, SPACE_BACKDROP_HEX, WorkspaceSlideState, rgb_alpha,
+    DragState, HAIKU_GOLD_HEX, Palette, SPACE_BACKDROP_HEX, WorkspaceSlideState, rgb_alpha,
 };
 use crate::view::MissionControlView;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnimationExt, Context, ImageSource, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation,
+    AnimationExt, AnyView, App, AppContext, Context, ImageSource, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Render, RenderImage, SharedString, SpringAnimation,
     SpringConfig, StatefulInteractiveElement, Styled, Window, div, img, px, rgb, rgba,
 };
 use renku_kit::animation::{
@@ -20,15 +20,68 @@ use renku_kit::animation::{
 use renku_mission_control::animation::{
     TimelinePhase, drag_ghost_target_size, interpolate_rect, scaled_card_rect,
 };
-use renku_mission_control::expose_layout::sort_slots_for_paint;
+use renku_mission_control::expose_layout::{scaled_pill_metrics, sort_slots_for_paint};
 use renku_mission_control::icons::{McIcon, mc_icon_image};
-use renku_mission_control::workspaces::StripDropTarget;
+use renku_mission_control::workspaces::{
+    StripDropTarget, scaled_grid_controls_metrics, scaled_strip_metrics,
+};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct TooltipStyle {
+    bg_rgb: u32,
+    border_rgb: u32,
+    text_rgb: u32,
+    font_px: f32,
+    pad_x: f32,
+    pad_y: f32,
+}
+
+impl TooltipStyle {
+    fn from_palette(p: &Palette) -> Self {
+        let scale = p.font_scale();
+        Self {
+            bg_rgb: p.pill_bg,
+            border_rgb: p.pill_border,
+            text_rgb: p.pill_text,
+            font_px: p.scaled_font(11.5),
+            pad_x: (8.0 * scale).round(),
+            pad_y: (4.0 * scale).round(),
+        }
+    }
+}
+
+struct StripTooltipView {
+    text: SharedString,
+    style: TooltipStyle,
+}
+
+impl Render for StripTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(self.style.pad_x))
+            .py(px(self.style.pad_y))
+            .rounded(px(4.0))
+            .bg(rgba(rgb_alpha(self.style.bg_rgb, 0.96)))
+            .border_1()
+            .border_color(rgb(self.style.border_rgb))
+            .text_size(px(self.style.font_px))
+            .text_color(rgb(self.style.text_rgb))
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+fn build_strip_tooltip(text: SharedString, style: TooltipStyle, cx: &mut App) -> AnyView {
+    cx.new(|_| StripTooltipView { text, style }).into()
+}
 
 impl MissionControlView {
     fn render_workspace_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let strip_m = scaled_strip_metrics(p.font_scale());
+        let tooltip_style = TooltipStyle::from_palette(p);
         let strip_h = self.strip_layout.strip_rect.h;
         let compact = self.strip_layout.compact_labels;
         let active_drop = self.drag.as_ref().and_then(|d| d.drop_target);
@@ -185,6 +238,10 @@ impl MissionControlView {
             // Hover close button for empty workspaces on single-row strips
             if tile.can_remove && is_hovered && !is_dragging {
                 let close_ws = ws_idx;
+                let remove_tooltip =
+                    SharedString::from(self.catalog.tr("Remove Workspace").to_string());
+                let close_sz = strip_m.close_btn_size;
+                let close_icon_sz = strip_m.close_icon_size;
                 thumb = thumb.child(
                     div()
                         .id(("mc-ws-close", ws_idx))
@@ -192,15 +249,18 @@ impl MissionControlView {
                         .absolute()
                         .right(px(3.0))
                         .top(px(3.0))
-                        .w(px(16.0))
-                        .h(px(16.0))
-                        .rounded(px(8.0))
+                        .w(px(close_sz))
+                        .h(px(close_sz))
+                        .rounded(px(close_sz * 0.5))
                         .bg(rgba(0x181818D8))
                         .border_1()
                         .border_color(rgb(0x909090))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .tooltip(move |_window, cx| {
+                            build_strip_tooltip(remove_tooltip.clone(), tooltip_style, cx)
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -209,9 +269,9 @@ impl MissionControlView {
                             }),
                         )
                         .child(
-                            img(mc_icon_image(McIcon::Close, 10, 0xFFFFFF))
-                                .w(px(10.0))
-                                .h(px(10.0)),
+                            img(mc_icon_image(McIcon::Close, close_icon_sz as u32, 0xFFFFFF))
+                                .w(px(close_icon_sz))
+                                .h(px(close_icon_sz)),
                         ),
                 );
             }
@@ -239,7 +299,7 @@ impl MissionControlView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(strip_m.label_gap))
                 .child(thumb);
 
             if !compact {
@@ -290,7 +350,7 @@ impl MissionControlView {
                 )
                 .child(body_node);
 
-            let extra_h = if compact { 0.0 } else { 20.0 };
+            let extra_h = self.strip_layout.label_h;
             let slot_node: gpui::AnyElement =
                 if self.timeline.is_animating() || self.slide.is_some() {
                     slot_inner
@@ -359,6 +419,8 @@ impl MissionControlView {
             } else {
                 Motion::ease_out(ms(120))
             };
+            let add_tooltip = SharedString::from(self.catalog.tr("Add Workspace").to_string());
+            let add_icon_sz = strip_m.add_icon_size;
             let add_btn = div()
                 .id("mc-ws-add")
                 .cursor_pointer()
@@ -375,6 +437,9 @@ impl MissionControlView {
                 .flex()
                 .items_center()
                 .justify_center()
+                .tooltip(move |_window, cx| {
+                    build_strip_tooltip(add_tooltip.clone(), tooltip_style, cx)
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -385,11 +450,11 @@ impl MissionControlView {
                 .child(
                     img(mc_icon_image(
                         McIcon::Plus,
-                        14,
+                        add_icon_sz as u32,
                         if is_drop { 0x111111 } else { p.strip_text },
                     ))
-                    .w(px(14.0))
-                    .h(px(14.0)),
+                    .w(px(add_icon_sz))
+                    .h(px(add_icon_sz)),
                 );
             bar = bar.child(
                 add_btn
@@ -408,6 +473,7 @@ impl MissionControlView {
 
     fn render_grid_controls(&self, strip_h: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let gc = scaled_grid_controls_metrics(p.font_scale());
         let g = self.grid;
         let cols_minus_ok = g.can_remove_column();
         let cols_plus_ok = g.can_add_column();
@@ -418,8 +484,8 @@ impl MissionControlView {
             let fg = if enabled { p.strip_text } else { 0x808A96 };
             div()
                 .id(id)
-                .w(px(22.0))
-                .h(px(22.0))
+                .w(px(gc.btn_size))
+                .h(px(gc.btn_size))
                 .rounded(px(3.0))
                 .bg(rgba(if enabled {
                     p.btn_bg_rgba
@@ -435,7 +501,11 @@ impl MissionControlView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(mc_icon_image(icon, 11, fg)).w(px(11.0)).h(px(11.0)))
+                .child(
+                    img(mc_icon_image(icon, gc.icon_size as u32, fg))
+                        .w(px(gc.icon_size))
+                        .h(px(gc.icon_size)),
+                )
         };
 
         let col_minus = make_stepper_btn("mc-cols-minus", McIcon::Minus, cols_minus_ok)
@@ -497,7 +567,7 @@ impl MissionControlView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(gc.label_gap))
                 .child(
                     div()
                         .text_size(px(p.scaled_font(11.5)))
@@ -510,11 +580,11 @@ impl MissionControlView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(gc.btn_gap))
                         .child(minus_btn)
                         .child(
                             div()
-                                .w(px(22.0))
+                                .w(px(gc.counter_w))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -526,23 +596,23 @@ impl MissionControlView {
                 )
         };
 
-        let box_h = 66.0f32;
+        let box_h = gc.panel_h;
         let top_y = ((strip_h - box_h) * 0.5).max(8.0);
         div()
             .id("mc-grid-controls")
             .absolute()
             .right(px(16.0))
             .top(px(top_y))
-            .w(px(174.0))
-            .px(px(10.0))
-            .py(px(8.0))
+            .w(px(gc.panel_w))
+            .px(px(gc.pad_x))
+            .py(px(gc.pad_y))
             .rounded(px(5.0))
             .bg(rgba(rgb_alpha(0xFFFFFF, if p.is_dark { 0.06 } else { 0.10 })))
             .border_1()
             .border_color(rgba(p.strip_border_rgba))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(gc.row_gap))
             .child(make_row(
                 self.catalog.tr("Columns").to_string(),
                 g.columns,
@@ -797,10 +867,14 @@ impl MissionControlView {
             // Centered beveled title pill floating cleanly below the exact w×h
             // window card so the window image is never vertically compressed at
             // morph_t == 0.0 (pixel-exact match with desktop frame!).
+            let pill_m = scaled_pill_metrics(p.font_scale());
             let mut pill = div()
-                .max_w(px((base_rect.w + 48.0).clamp(160.0, 420.0)))
-                .h(px(24.0))
-                .px(px(10.0))
+                .max_w(px(
+                    (base_rect.w + pill_m.overhang_x * 2.0)
+                        .clamp(pill_m.min_max_w, pill_m.max_max_w),
+                ))
+                .h(px(pill_m.pill_h))
+                .px(px(pill_m.pad_x))
                 .rounded(px(3.0))
                 .opacity(self.pose.pill_alpha)
                 .bg(rgba(rgb_alpha(p.pill_bg, 0.96)))
@@ -813,18 +887,19 @@ impl MissionControlView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0));
+                .gap(px(pill_m.content_gap));
 
             if let Some(ic) = vis.icon.clone() {
                 pill = pill.child(
                     img(ImageSource::Render(ic))
-                        .w(px(15.0))
-                        .h(px(15.0))
+                        .w(px(pill_m.icon_size))
+                        .h(px(pill_m.icon_size))
                         .flex_shrink_0(),
                 );
             }
             pill = pill.child(
                 div()
+                    .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_size(px(p.scaled_font(12.0)))
@@ -837,10 +912,10 @@ impl MissionControlView {
                 Some(
                     div()
                         .absolute()
-                        .left(px(-24.0))
-                        .right(px(-24.0))
-                        .bottom(px(-32.0 - self.pose.pill_offset_y))
-                        .h(px(24.0))
+                        .left(px(-pill_m.overhang_x))
+                        .right(px(-pill_m.overhang_x))
+                        .bottom(px(-pill_m.pill_bottom_offset - self.pose.pill_offset_y))
+                        .h(px(pill_m.pill_h))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1298,8 +1373,8 @@ impl Render for MissionControlView {
                 .opacity(self.pose.pill_alpha * 0.88)
                 .child(
                     div()
-                        .px(px(12.0))
-                        .py(px(4.0))
+                        .px(px((12.0 * p.font_scale()).round()))
+                        .py(px((4.0 * p.font_scale()).round()))
                         .rounded(px(4.0))
                         .bg(rgba(rgb_alpha(p.hint_bg, 0.72)))
                         .text_size(px(p.scaled_font(11.5)))

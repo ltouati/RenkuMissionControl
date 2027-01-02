@@ -72,6 +72,57 @@ pub struct WindowCardInput {
     pub preview_h: f32,
 }
 
+/// Scaled geometry for window title pills floating below Exposé cards so
+/// 18pt–24pt HiDPI text (`font_scale` 1.5×–2.0×) has generous vertical
+/// clearance with zero ascender/descender clipping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PillMetrics {
+    pub pill_h: f32,
+    pub pill_gap: f32,
+    pub pill_bottom_offset: f32,
+    pub label_reserve_h: f32,
+    pub icon_size: f32,
+    pub pad_x: f32,
+    pub content_gap: f32,
+    pub overhang_x: f32,
+    pub min_max_w: f32,
+    pub max_max_w: f32,
+}
+
+/// Computes title-pill and label-reserve metrics for `font_scale`
+/// (`1.0` at 12pt, `1.5` at 18pt, `2.0` at 24pt).
+#[must_use]
+pub fn scaled_pill_metrics(font_scale: f32) -> PillMetrics {
+    let scale = if font_scale.is_finite() {
+        font_scale.clamp(1.0, 2.5)
+    } else {
+        1.0
+    };
+    let delta = scale - 1.0;
+    let pill_h = (24.0 + 28.0 * delta).round();
+    let pill_gap = (8.0 + 4.0 * delta).round();
+    let pill_bottom_offset = pill_h + pill_gap;
+    let label_reserve_h = pill_bottom_offset + (2.0 + 4.0 * delta).round();
+    let icon_size = (15.0 + 13.0 * delta).round();
+    let pad_x = (10.0 * scale).round();
+    let content_gap = (6.0 * scale).round();
+    let overhang_x = (24.0 * scale).round();
+    let min_max_w = (160.0 * scale).round();
+    let max_max_w = (420.0 * scale).round();
+    PillMetrics {
+        pill_h,
+        pill_gap,
+        pill_bottom_offset,
+        label_reserve_h,
+        icon_size,
+        pad_x,
+        content_gap,
+        overhang_x,
+        min_max_w,
+        max_max_w,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExposeConfig {
     pub pad_x: f32,
@@ -91,6 +142,19 @@ impl Default for ExposeConfig {
             gap_y: 28.0,
             label_reserve_h: 34.0,
             max_single_fraction: 0.72,
+        }
+    }
+}
+
+impl ExposeConfig {
+    /// Returns an `ExposeConfig` whose `label_reserve_h` scales with
+    /// `font_scale` so 18pt–24pt title pills never collide with lower rows.
+    #[must_use]
+    pub fn for_font_scale(font_scale: f32) -> Self {
+        let pill = scaled_pill_metrics(font_scale);
+        Self {
+            label_reserve_h: pill.label_reserve_h,
+            ..Self::default()
         }
     }
 }
@@ -559,5 +623,62 @@ mod tests {
         // Non-finite / zero dims fall back cleanly to valid finite rect
         let safe = solve_quick_zoom_rect(f32::NAN, 0.0, vp);
         assert!(safe.w.is_finite() && safe.h.is_finite() && safe.w >= 80.0 && safe.h >= 60.0);
+    }
+
+    #[test]
+    fn scaled_pill_metrics_and_expose_config_prevent_18pt_and_24pt_clipping() {
+        // Baseline 12pt (1.0x) matches historical defaults exactly.
+        let m1 = scaled_pill_metrics(1.0);
+        assert_eq!(m1.pill_h, 24.0);
+        assert_eq!(m1.pill_bottom_offset, 32.0);
+        assert_eq!(m1.label_reserve_h, 34.0);
+        assert_eq!(ExposeConfig::for_font_scale(1.0), ExposeConfig::default());
+
+        // 18pt (1.5x) gives generous vertical clearance above 18px font + descenders.
+        let m15 = scaled_pill_metrics(1.5);
+        assert!(m15.pill_h >= 36.0, "18pt pill height too tight: {}", m15.pill_h);
+        assert!(m15.pill_bottom_offset > m15.pill_h);
+        assert!(
+            m15.label_reserve_h > m15.pill_bottom_offset,
+            "reserve {} must exceed bottom offset {}",
+            m15.label_reserve_h,
+            m15.pill_bottom_offset
+        );
+
+        // 24pt (2.0x) scales further monotonically and guards NaN/sub-1.0 inputs.
+        let m2 = scaled_pill_metrics(2.0);
+        assert!(m2.pill_h >= 48.0 && m2.label_reserve_h > m15.label_reserve_h);
+        assert_eq!(scaled_pill_metrics(f32::NAN), m1);
+        assert_eq!(scaled_pill_metrics(0.5), m1);
+
+        // Multi-row layout at 18pt reserves the full scaled pill height with zero overlap.
+        let vp = Rect::new(0.0, 150.0, 1920.0, 876.0);
+        let cfg18 = ExposeConfig::for_font_scale(1.5);
+        let inputs = vec![
+            mk(1, 50.0, 50.0, 800.0, 500.0),
+            mk(2, 950.0, 50.0, 800.0, 500.0),
+            mk(3, 50.0, 550.0, 800.0, 500.0),
+            mk(4, 950.0, 550.0, 800.0, 500.0),
+        ];
+        let slots = solve_expose_layout(&inputs, vp, cfg18);
+        assert_eq!(slots.len(), 4);
+        for (i, s) in slots.iter().enumerate() {
+            let a = Rect::new(
+                s.slot_rect.x,
+                s.slot_rect.y,
+                s.slot_rect.w,
+                s.slot_rect.h + cfg18.label_reserve_h,
+            );
+            assert!(a.bottom() <= vp.bottom() - cfg18.pad_y + 1.0);
+            for o in slots.iter().skip(i + 1) {
+                let b = Rect::new(
+                    o.slot_rect.x,
+                    o.slot_rect.y,
+                    o.slot_rect.w,
+                    o.slot_rect.h + cfg18.label_reserve_h,
+                );
+                assert!(!a.intersects(&b), "18pt slots with pills must not overlap: {a:?} vs {b:?}");
+            }
+        }
     }
 }

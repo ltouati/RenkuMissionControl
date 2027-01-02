@@ -30,6 +30,41 @@ use renku_mission_control::snap::{SnapCommand, compute_snap_rect, usable_work_ar
 use renku_mission_control::workspaces::{SwitchDirection, WorkspaceGrid};
 use std::process::ExitCode;
 
+fn is_help_requested(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
+fn usage_text() -> &'static str {
+    "Usage: MissionControl [OPTIONS]
+
+RenkuOS Mission Control — live window overview, workspace switcher, and window snapping.
+
+Options:
+  -h, --help                     Show this help message and exit
+      --daemon                   Start hidden as a resident background daemon
+      --one-shot                 Run once and exit on dismiss (disable resident mode)
+      --quit                     Quit a running resident MissionControl instance
+      --keep-open                Keep the overlay open (implies --one-shot unless --daemon)
+      --quick-zoom               Toggle Quick-Zoom peek on the running overlay
+      --grid <COLS>x<ROWS>       Override workspace grid dimensions (up to 32 total)
+      --workspace <N>            Start on 1-based workspace index N
+      --switch-workspace <DIR>   Switch workspace (left, right, up, down)
+      --snap <ZONE>              Snap active window (left, right, top-left, top-right,
+                                 bottom-left, bottom-right, maximize, center)
+      --appearance <MODE>        Force light or dark appearance (light, dark)
+      --locale <CODE>            Override UI locale (en, fr, de, es, ja)
+      --reduce-motion            Disable enter/exit and slide animations
+      --force-overlay            Use screenshot overlay instead of live compositor zoom
+      --preview-progress <0..1>  Freeze workspace slide at normalized progress
+      --install-shortcuts        Install default RenkuOS keyboard shortcuts"
+}
+
+fn format_snap_error(rc: i32) -> String {
+    format!(
+        "Could not snap the active window (error {rc}). Ensure a resizable window is focused and window snapping is supported by the running desktop session."
+    )
+}
+
 fn parse_finite_progress(raw: &str) -> Option<f32> {
     raw.parse::<f32>()
         .ok()
@@ -68,10 +103,7 @@ fn run_switch_workspace_cli(
             return ExitCode::FAILURE;
         }
     };
-    let catalog = match &locale_override {
-        Some(loc) => Catalog::for_locale(loc),
-        None => Catalog::from_system_locale(),
-    };
+    let catalog = Catalog::from_system_locale_with_override(locale_override.as_deref());
     let ok = bridge::run_native_workspace_slide(
         dir.dx() as f32,
         dir.dy() as f32,
@@ -104,9 +136,7 @@ fn run_snap_cli(zone_arg: &str) -> ExitCode {
     match bridge::snap_active_window(target) {
         Ok(()) => ExitCode::SUCCESS,
         Err(rc) => {
-            eprintln!(
-                "Snap failed (code {rc}); ensure an active resizable window exists and RenkuOS app_server supports AS_SNAP_WINDOW_BY_TOKEN."
-            );
+            eprintln!("{}", format_snap_error(rc));
             ExitCode::FAILURE
         }
     }
@@ -114,6 +144,11 @@ fn run_snap_cli(zone_arg: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+
+    if is_help_requested(&args) {
+        println!("{}", usage_text());
+        return ExitCode::SUCCESS;
+    }
 
     if args.iter().any(|a| a == "--install-shortcuts") {
         match shortcuts::install_shortcuts() {
@@ -248,10 +283,7 @@ fn main() -> ExitCode {
     app.run(move |cx: &mut App| {
         cx.set_reduce_motion(reduce_motion);
         let theme = HaikuTheme::from_system();
-        let catalog = match &locale_override {
-            Some(loc) => Catalog::for_locale(loc),
-            None => Catalog::from_system_locale(),
-        };
+        let catalog = Catalog::from_system_locale_with_override(locale_override.as_deref());
 
         // Use compositor-native live window zoom when app_server supports
         // AS_SET_WINDOW_TRANSFORMS (unless --force-overlay requests preview mode).
@@ -356,5 +388,32 @@ mod tests {
         assert_eq!(parse_finite_progress("NaN"), None);
         assert_eq!(parse_finite_progress("inf"), None);
         assert_eq!(parse_finite_progress("-inf"), None);
+    }
+
+    #[test]
+    fn help_flag_parsing_handles_short_and_long_forms_and_usage_is_concise() {
+        let mk = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(is_help_requested(&mk(&["MissionControl", "--help"])));
+        assert!(is_help_requested(&mk(&["MissionControl", "-h"])));
+        assert!(is_help_requested(&mk(&["MissionControl", "--daemon", "-h"])));
+        assert!(!is_help_requested(&mk(&["MissionControl"])));
+        assert!(!is_help_requested(&mk(&["MissionControl", "--daemon"])));
+        // argv[0] alone must never trigger help even if strangely named.
+        assert!(!is_help_requested(&mk(&["--help"])));
+
+        let help = usage_text();
+        assert!(help.contains("Usage: MissionControl"));
+        assert!(help.contains("--help"));
+        assert!(help.contains("--snap"));
+        assert!(help.contains("--switch-workspace"));
+        assert!(help.contains("--locale"));
+    }
+
+    #[test]
+    fn snap_error_message_uses_plain_language_without_internal_opcodes() {
+        let msg = format_snap_error(-2147483648);
+        assert!(!msg.contains("AS_SNAP_WINDOW_BY_TOKEN"));
+        assert!(!msg.contains("app_server"));
+        assert!(msg.contains("resizable window"));
     }
 }

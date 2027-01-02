@@ -16,8 +16,116 @@ const BASE_THUMB_H: f32 = 80.0;
 const ADD_BTN_SIZE: f32 = 28.0;
 const SIDE_MARGIN: f32 = 16.0;
 /// Space reserved on the right side of the top bar for the frosted `Cols × Rows`
-/// matrix control so thumbnails never collide with it.
+/// matrix control at 1.0× font scale so thumbnails never collide with it.
 pub const GRID_CONTROLS_RESERVE_W: f32 = 196.0;
+
+/// Scaled geometry for the frosted `Columns − N +` / `Rows − M +` grid stepper
+/// panel on the right edge of the top workspace strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridControlsMetrics {
+    pub panel_w: f32,
+    pub panel_h: f32,
+    pub reserve_w: f32,
+    pub btn_size: f32,
+    pub icon_size: f32,
+    pub counter_w: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub row_gap: f32,
+    pub btn_gap: f32,
+    pub label_gap: f32,
+}
+
+/// Computes font-scaled metrics for the grid stepper panel so localized labels
+/// such as `"Colonnes"` / `"Spalten"` / `"Columnas"` fit cleanly at 18pt–24pt.
+#[must_use]
+pub fn scaled_grid_controls_metrics(font_scale: f32) -> GridControlsMetrics {
+    let scale = if font_scale.is_finite() {
+        font_scale.clamp(1.0, 2.5)
+    } else {
+        1.0
+    };
+    let panel_w = (174.0 * scale).round();
+    let btn_size = (22.0 * scale).round();
+    let icon_size = (11.0 * scale).round();
+    let counter_w = (22.0 * scale).round();
+    let pad_x = (10.0 * scale).round();
+    let pad_y = (8.0 * scale).round();
+    let row_gap = (6.0 * scale).round();
+    let btn_gap = (4.0 * scale).round();
+    let label_gap = (8.0 * scale).round();
+    let panel_h = (2.0 * btn_size + row_gap + 2.0 * pad_y).max((66.0 * scale).round());
+    let reserve_w = panel_w + (22.0 * scale).round();
+    GridControlsMetrics {
+        panel_w,
+        panel_h,
+        reserve_w,
+        btn_size,
+        icon_size,
+        counter_w,
+        pad_x,
+        pad_y,
+        row_gap,
+        btn_gap,
+        label_gap,
+    }
+}
+
+/// Scaled geometry for the top workspace strip and single-row workspace labels
+/// so long localized names (`"Arbeitsfläche 1"`, `"ワークスペース 1"`) never
+/// clip at 18pt–24pt HiDPI font sizes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceStripMetrics {
+    pub strip_height: f32,
+    pub base_thumb_w: f32,
+    pub base_thumb_h: f32,
+    pub label_h_single: f32,
+    pub label_gap: f32,
+    pub compact_thumb_w_threshold: f32,
+    pub add_btn_size: f32,
+    pub add_icon_size: f32,
+    pub close_btn_size: f32,
+    pub close_icon_size: f32,
+}
+
+#[must_use]
+pub fn scaled_strip_metrics(font_scale: f32) -> WorkspaceStripMetrics {
+    let scale = if font_scale.is_finite() {
+        font_scale.clamp(1.0, 2.5)
+    } else {
+        1.0
+    };
+    let delta = scale - 1.0;
+    let base_thumb_h = (BASE_THUMB_H * (1.0 + 0.25 * delta)).round();
+    let base_thumb_w = if delta <= 0.001 {
+        BASE_THUMB_W
+    } else {
+        (base_thumb_h * (16.0 / 9.0)).round()
+    };
+    let label_h_single = (22.0 + 28.0 * delta).round();
+    let label_gap = (5.0 * scale).round();
+    let compact_thumb_w_threshold = (102.0 * (1.0 + 0.35 * delta)).round();
+    let add_btn_size = (ADD_BTN_SIZE + 16.0 * delta).round();
+    let add_icon_size = (14.0 + 8.0 * delta).round();
+    let close_btn_size = (16.0 + 6.0 * delta).round();
+    let close_icon_size = (10.0 + 4.0 * delta).round();
+    let grid_controls = scaled_grid_controls_metrics(scale);
+    let strip_height = (base_thumb_h + label_h_single + (16.0 * scale).round())
+        .max(WORKSPACE_STRIP_HEIGHT)
+        .max(grid_controls.panel_h + 16.0);
+    WorkspaceStripMetrics {
+        strip_height,
+        base_thumb_w,
+        base_thumb_h,
+        label_h_single,
+        label_gap,
+        compact_thumb_w_threshold,
+        add_btn_size,
+        add_icon_size,
+        close_btn_size,
+        close_icon_size,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceGrid {
@@ -101,6 +209,9 @@ pub struct WorkspaceStripLayout {
     pub tiles: Vec<WorkspaceTile>,
     pub add_button_rect: Option<Rect>,
     pub compact_labels: bool,
+    /// Vertical space reserved below each tile for its single-row label
+    /// (`0.0` when `compact_labels` is true, scaled by `font_scale` otherwise).
+    pub label_h: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,11 +339,33 @@ pub fn compute_workspace_strip(
     active_workspace: usize,
     windows_per_workspace: &[Vec<(Rect, bool)>],
 ) -> WorkspaceStripLayout {
+    compute_workspace_strip_for_scale(
+        screen_w,
+        screen_h,
+        grid,
+        active_workspace,
+        windows_per_workspace,
+        1.0,
+    )
+}
+
+pub fn compute_workspace_strip_for_scale(
+    screen_w: f32,
+    screen_h: f32,
+    grid: WorkspaceGrid,
+    active_workspace: usize,
+    windows_per_workspace: &[Vec<(Rect, bool)>],
+    font_scale: f32,
+) -> WorkspaceStripLayout {
     let grid = WorkspaceGrid::new(grid.columns, grid.rows);
     let cols = grid.columns;
     let rows = grid.rows;
     let total = grid.total();
     let show_add = grid.can_add_column();
+    let strip_m = scaled_strip_metrics(font_scale);
+    let controls_m = scaled_grid_controls_metrics(font_scale);
+    let controls_reserve_w = controls_m.reserve_w;
+    let add_btn_size = strip_m.add_btn_size;
 
     let safe_sw = if screen_w.is_finite() {
         screen_w.max(480.0)
@@ -247,13 +380,13 @@ pub fn compute_workspace_strip(
 
     // Compact labels when multi-row or dense single-row so text never clips.
     let desired_thumb_h: f32 = match rows {
-        1 => BASE_THUMB_H,
+        1 => strip_m.base_thumb_h,
         2 => 62.0,
         3 => 48.0,
         4 => 38.0,
         _ => 28.0,
     };
-    let max_strip_h = (safe_sh * 0.40).max(WORKSPACE_STRIP_HEIGHT);
+    let max_strip_h = (safe_sh * 0.40).max(strip_m.strip_height);
     let pad_y: f32 = if rows <= 4 { 10.0 } else { 6.0 };
     let mut row_gap: f32 = if rows == 1 {
         0.0
@@ -264,18 +397,19 @@ pub fn compute_workspace_strip(
     } else {
         3.0
     };
-    let label_h_single = 22.0;
+    let label_h_single = strip_m.label_h_single;
 
     // Determine thumbnail height fitting vertically within max_strip_h.
     let max_h_per_row = if rows == 1 {
-        BASE_THUMB_H
+        strip_m.base_thumb_h
     } else {
-        let avail_v = (max_strip_h - pad_y * 2.0 - row_gap * ((rows - 1) as f32)).max(rows as f32 * 8.0);
+        let avail_v =
+            (max_strip_h - pad_y * 2.0 - row_gap * ((rows - 1) as f32)).max(rows as f32 * 8.0);
         (avail_v / (rows as f32)).min(desired_thumb_h)
     };
 
-    let mut thumb_h = max_h_per_row.clamp(8.0, BASE_THUMB_H);
-    let mut thumb_w = (thumb_h * (16.0 / 9.0)).clamp(16.0, BASE_THUMB_W);
+    let mut thumb_h = max_h_per_row.clamp(8.0, strip_m.base_thumb_h);
+    let mut thumb_w = (thumb_h * (16.0 / 9.0)).clamp(16.0, strip_m.base_thumb_w);
 
     // Reserve symmetric margins so centered grid never collides with right controls.
     let mut col_gap: f32 = if cols <= 6 {
@@ -285,8 +419,8 @@ pub fn compute_workspace_strip(
     } else {
         4.0
     };
-    let add_space = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
-    let usable_w = (safe_sw - SIDE_MARGIN * 2.0 - GRID_CONTROLS_RESERVE_W - add_space).max(120.0);
+    let add_space = if show_add { col_gap + add_btn_size } else { 0.0 };
+    let usable_w = (safe_sw - SIDE_MARGIN * 2.0 - controls_reserve_w - add_space).max(120.0);
     let needed_w = (cols as f32) * thumb_w + (cols.saturating_sub(1) as f32) * col_gap;
 
     if needed_w > usable_w {
@@ -295,23 +429,23 @@ pub fn compute_workspace_strip(
         } else {
             col_gap = 8.0;
         }
-        let add_sp = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
-        let avail_w = (safe_sw - SIDE_MARGIN * 2.0 - GRID_CONTROLS_RESERVE_W - add_sp).max(96.0);
+        let add_sp = if show_add { col_gap + add_btn_size } else { 0.0 };
+        let avail_w = (safe_sw - SIDE_MARGIN * 2.0 - controls_reserve_w - add_sp).max(96.0);
         let max_w = ((avail_w - (cols.saturating_sub(1) as f32) * col_gap) / (cols as f32)).max(16.0);
         thumb_w = thumb_w.min(max_w);
         thumb_h = (thumb_w * (9.0 / 16.0)).max(9.0);
     }
 
-    let compact_labels = rows > 1 || thumb_w < 102.0;
+    let compact_labels = rows > 1 || thumb_w < strip_m.compact_thumb_w_threshold;
     let extra_label_h = if compact_labels { 0.0 } else { label_h_single };
 
     let cell_step_y = thumb_h + extra_label_h + row_gap;
     let content_h = (rows as f32) * (thumb_h + extra_label_h)
         + (rows.saturating_sub(1) as f32) * row_gap;
     let strip_h = if rows == 1 {
-        WORKSPACE_STRIP_HEIGHT
+        strip_m.strip_height
     } else {
-        (content_h + pad_y * 2.0).clamp(WORKSPACE_STRIP_HEIGHT, max_strip_h)
+        (content_h + pad_y * 2.0).clamp(strip_m.strip_height, max_strip_h)
     };
 
     // Re-adjust row_gap slightly if strip_h was clamped on extreme row counts (e.g. 1x32).
@@ -325,12 +459,12 @@ pub fn compute_workspace_strip(
     let final_content_h = (rows as f32) * (thumb_h + extra_label_h)
         + (rows.saturating_sub(1) as f32) * row_gap;
 
-    let add_space_final = if show_add { col_gap + ADD_BTN_SIZE } else { 0.0 };
+    let add_space_final = if show_add { col_gap + add_btn_size } else { 0.0 };
     let grid_w = (cols as f32) * thumb_w + (cols.saturating_sub(1) as f32) * col_gap;
     let total_w = grid_w + add_space_final;
 
     // Center horizontally across screen, clamping left if right controls would overlap.
-    let max_right = safe_sw - SIDE_MARGIN - GRID_CONTROLS_RESERVE_W;
+    let max_right = safe_sw - SIDE_MARGIN - controls_reserve_w;
     let ideal_start_x = (safe_sw - total_w) * 0.5;
     let start_x = ideal_start_x
         .min(max_right - total_w)
@@ -392,15 +526,15 @@ pub fn compute_workspace_strip(
             .map(|t| t.rect.right())
             .fold(start_x, f32::max);
         let btn_y = if rows == 1 {
-            start_y + (thumb_h - ADD_BTN_SIZE) * 0.5
+            start_y + (thumb_h - add_btn_size) * 0.5
         } else {
-            (strip_h - ADD_BTN_SIZE) * 0.5
+            (strip_h - add_btn_size) * 0.5
         };
         Some(Rect::new(
             (grid_right + col_gap).round(),
             btn_y.round(),
-            ADD_BTN_SIZE,
-            ADD_BTN_SIZE,
+            add_btn_size,
+            add_btn_size,
         ))
     } else {
         None
@@ -413,6 +547,7 @@ pub fn compute_workspace_strip(
         tiles,
         add_button_rect,
         compact_labels,
+        label_h: extra_label_h,
     }
 }
 
@@ -449,7 +584,11 @@ pub fn hit_test_strip_drop(
         return None;
     }
     let pad = if layout.grid.rows > 2 { 2.0 } else { 5.0 };
-    let extra_bottom = if layout.compact_labels { 0.0 } else { 18.0 };
+    let extra_bottom = if layout.compact_labels {
+        0.0
+    } else {
+        layout.label_h.max(18.0)
+    };
     for tile in &layout.tiles {
         let expanded = Rect::new(
             tile.rect.x - pad,
@@ -668,5 +807,68 @@ mod tests {
         );
         // Out-of-range workspace index leaves mask unchanged
         assert_eq!(shift_workspace_mask_after_removal(0b1011, 32), 0b1011);
+    }
+
+    #[test]
+    fn scaled_grid_controls_and_workspace_strip_accommodate_18pt_and_24pt_hidpi() {
+        // 1.0x baseline matches historical constants exactly.
+        let gc1 = scaled_grid_controls_metrics(1.0);
+        assert_eq!(gc1.panel_w, 174.0);
+        assert_eq!(gc1.panel_h, 66.0);
+        assert_eq!(gc1.btn_size, 22.0);
+        assert_eq!(gc1.counter_w, 22.0);
+        assert_eq!(gc1.reserve_w, GRID_CONTROLS_RESERVE_W);
+
+        let sm1 = scaled_strip_metrics(1.0);
+        assert_eq!(sm1.strip_height, WORKSPACE_STRIP_HEIGHT);
+        assert_eq!(sm1.label_h_single, 22.0);
+
+        // 18pt (1.5x): stepper fits "Colonnes"/"Spalten" and strip fits "Arbeitsfläche 1"/"ワークスペース 1".
+        let gc15 = scaled_grid_controls_metrics(1.5);
+        assert!(gc15.panel_w >= 260.0, "18pt stepper panel_w={}", gc15.panel_w);
+        assert!(gc15.panel_h >= 98.0, "18pt stepper panel_h={}", gc15.panel_h);
+        assert!(gc15.btn_size >= 33.0 && gc15.counter_w >= 33.0);
+        assert!(gc15.reserve_w > gc15.panel_w + 16.0);
+
+        let sm15 = scaled_strip_metrics(1.5);
+        assert!(sm15.strip_height >= 148.0, "18pt strip_height={}", sm15.strip_height);
+        assert!(sm15.label_h_single >= 36.0, "18pt label_h_single={}", sm15.label_h_single);
+        assert!(sm15.strip_height >= gc15.panel_h + 16.0);
+
+        let layout18 = compute_workspace_strip_for_scale(
+            1440.0,
+            900.0,
+            WorkspaceGrid::new(3, 1),
+            0,
+            &vec![vec![]; 3],
+            1.5,
+        );
+        assert!(!layout18.compact_labels);
+        assert_eq!(layout18.label_h, sm15.label_h_single);
+        assert_eq!(layout18.strip_rect.h, sm15.strip_height);
+        let add = layout18.add_button_rect.expect("add button present");
+        assert!(
+            add.right() <= 1440.0 - SIDE_MARGIN - gc15.reserve_w + 1.0,
+            "add button {} must not overlap scaled grid controls (reserve={})",
+            add.right(),
+            gc15.reserve_w
+        );
+        for t in &layout18.tiles {
+            assert!(
+                t.rect.bottom() + layout18.label_h <= layout18.strip_rect.h,
+                "single-row label must fit inside strip at 18pt: tile={:?} label_h={} strip_h={}",
+                t.rect,
+                layout18.label_h,
+                layout18.strip_rect.h
+            );
+        }
+
+        // 24pt (2.0x) scales further and non-finite inputs fall back to 1.0x.
+        let gc2 = scaled_grid_controls_metrics(2.0);
+        let sm2 = scaled_strip_metrics(2.0);
+        assert!(gc2.panel_w > gc15.panel_w && gc2.panel_h > gc15.panel_h);
+        assert!(sm2.strip_height > sm15.strip_height && sm2.label_h_single > sm15.label_h_single);
+        assert_eq!(scaled_grid_controls_metrics(f32::NAN), gc1);
+        assert_eq!(scaled_strip_metrics(f32::INFINITY), sm1);
     }
 }
