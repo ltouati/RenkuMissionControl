@@ -1,109 +1,107 @@
 # RenkuMissionControl
 
-Live **Mission Control / Exposé** window overview, interactive **16:9 workspace switcher**, and **keyboard window snapping** for **RenkuOS** — rendered natively with Rust + **GPUI (`gpui.rs`)** and hardware-accelerated **Virtio-GPU Venus** zero-copy presentation (`AS_SET_3D_OVERLAY`).
+[![CI](https://github.com/ltouati/RenkuMissionControl/actions/workflows/ci.yml/badge.svg)](https://github.com/ltouati/RenkuMissionControl/actions/workflows/ci.yml)
 
----
+A live window overview, visual workspace switcher, and keyboard window snapper for RenkuOS.
 
-## Screenshots
+![RenkuMissionControl live window overview in Light Mode](docs/screenshots/mission-control-light.png)
 
-| Light Mode (Exposé + Translucent Bar) | Multi-Row Workspace Grid (`3×2`) |
+| Dark Mode | Quick-Zoom (`Space`) |
 | :---: | :---: |
-| ![Mission Control Light Mode](docs/screenshots/mission-control-light.png) | ![Mission Control 3x2 Grid](docs/screenshots/mission-control-grid-3x2.png) |
+| ![Dark Mode](docs/screenshots/mission-control-dark.png) | ![Quick-Zoom](docs/screenshots/mission-control-quick-zoom.png) |
 
-| Dark Mode (`4×3` Grid) | French Localization (`fr_FR`) |
+| French Localization | Fluid Workspace Slide |
 | :---: | :---: |
-| ![Mission Control Dark 4x3](docs/screenshots/mission-control-dark.png) | ![Mission Control French](docs/screenshots/mission-control-fr.png) |
+| ![French Localization](docs/screenshots/mission-control-fr.png) | ![Fluid Workspace Slide](docs/screenshots/mission-control-space-slide.png) |
 
-| Fluid macOS-Style Workspace Slide (`Ctrl+Left` / `Ctrl+Right` & Trackpad Swipe) |
-| :---: |
-| ![Mission Control Fluid Workspace Slide](docs/screenshots/mission-control-space-slide.png) |
+## What it does
 
----
+- **Live window overview**: Spreads every open window on the current workspace into a clean, non-overlapping grid with native app icons and golden Haiku tabs intact.
+- **Space Quick-Zoom**: Press `Space` to smoothly enlarge the selected or hovered window for a closer look without leaving Mission Control.
+- **Multi-row workspace bar**: View and manage up to 32 workspaces across custom `Columns × Rows` grids with inline `+` / `×` controls and tooltips, drag-and-drop window transfer, and fluid keyboard or 4-finger trackpad swipes.
+- **Keyboard window snapping**: Tile, maximize, or center the active window with `Ctrl+Alt+Arrows` while automatically respecting Deskbar bounds.
+- **HiDPI-ready and energy-efficient**: Scales cleanly at large font sizes (18pt HiDPI) with zero text clipping, respects Reduce Motion, and idles at 0 Hz in resident standby.
+- **Matches your system**: Automatically follows Light and Dark appearance and includes 5 built-in languages (English, French, German, Spanish, and Japanese).
 
-## What It Does
+## Quick Start
 
-- **Live Exposé Window Overview**: Scales every open window on the current workspace into a non-overlapping, aspect-ratio-preserving grid using `BPrivate::get_window_preview` (keeping Haiku's golden window tabs and chrome intact) with native HVIF app icons inside beveled title pills.
-- **60/120Hz Physics & Keyframe Animations**: Smooth enter/exit window morphs (`keyframe` `EaseOutQuint` / `EaseInOutCubic` + staggered title-pill reveal) paired with GPUI's native analytical `SpringAnimation` for velocity-preserving hover and keyboard-selection lift, with full `--reduce-motion` support and **0.0% idle CPU**.
-- **Arbitrary `Columns × Rows` Semi-Transparent Workspace Grid (up to 32 Spaces)**: Translucent macOS-style frosted top bar rendering RenkuOS's true 2D `columns × rows` workspace layout (`BPrivate::get_workspaces_layout` / `set_workspaces_layout`) with live miniature window silhouettes, inline frosted `Columns −/+` and `Rows −/+` steppers, quick `+` column button, hover `×` remove on single-row empty spaces, and **drag-and-drop window transfer onto any `(col, row)` workspace cell or `+`**.
-- **Fluid macOS-Style Workspace Transitions (`Ctrl+Left` / `Ctrl+Right` & Trackpad Swipe)**:
-  - Smooth horizontal/vertical `EaseOutQuint` space glide (`280 ms`, VSync-locked 60 FPS native 1:1 `BWindow` + `BBitmap` composer with off-screen pre-paint for zero black-frame flash) across a `28 px` dark `#0B1018` gutter with a floating frosted `Workspace N` + dots indicator pill and elastic rubber-band bounce (`200 ms`) at the first/last workspace boundaries.
-  - Automatically syncs target workspace display mode (`BScreen::SetMode`) before activating to eliminate hardware modeset flashes, hides both old and new Deskbar during sliding (restoring Deskbar seamlessly afterward with a failsafe watchdog), and works both inside Mission Control Exposé and directly from the live desktop (`--switch-workspace left|right|up|down`).
-- **Global Triggers & Keyboard Window Snapping**:
-  - `F3` or `Ctrl+Up` (or macOS-style **4-finger swipe up**) toggles Mission Control.
-  - `Ctrl+Left` / `Ctrl+Right` (or **4-finger trackpad swipe left/right**) glides smoothly between workspaces (traversing all spaces linearly across rows even on Haiku's default `2×2` grid).
-  - `Ctrl+Alt+Left` / `Right` / `Up` / `Down` snaps the active window to left half, right half, maximize, or centered Deskbar-aware bounds.
-  - Dragging any resizable window to a screen edge or corner triggers `app_server`'s magnetic snap preview and restores pre-snap size on drag-out ([RenkuOS/Source#2234](https://github.com/RenkuOS/Source/pull/2234)).
-- **Localized & Theme-Aware**: Automatically follows RenkuOS Light / Dark appearance and ships `.catkeys` catalogs for **English, French, German, Spanish, and Japanese**.
+Install from RenkuOS packages:
 
----
+```sh
+pkgman install renku_mission_control
+```
 
-## Quick Start on RenkuOS
-
-### 1. Install the `.hpkg`
-
-Copy `renku_mission_control-0.1.0-1-x86_64.hpkg` to `/boot/system/packages/` (or `/boot/home/config/packages/`).
-
-### 2. Register Global Shortcuts
+Register the default global shortcuts (one-time setup):
 
 ```sh
 renku-mission-control --install-shortcuts
 ```
 
-This idempotently registers `F3`, `Ctrl+Up`, `Ctrl+Left`, `Ctrl+Right`, and `Ctrl+Alt+Left/Right/Up/Down` in `/boot/home/config/settings/shortcuts_settings`.
+- **Open Mission Control**: Press `F3`, `Ctrl+Up`, or swipe up with 4 fingers — or launch **Deskbar → Applications → Mission Control**.
 
-### 3. Keyboard & Trackpad Controls Inside Mission Control
+### Keyboard & Trackpad Shortcuts
 
 | Input | Action |
 | :--- | :--- |
-| `F3` / `Ctrl+Up` / `Esc` | Toggle or close Mission Control |
-| `Ctrl+Left` / `Ctrl+Right` | Fluidly slide to the previous / next workspace (rubber-band bounce at edges) |
-| Two-finger horizontal scroll / 4-finger swipe | Fluidly glide between workspaces inside Exposé |
-| `Arrow Keys` / `Tab` | Move selection across the 2D window grid |
-| `Enter` / `Space` / Click | Focus selected window (unminimizes automatically) |
-| `1` – `9` | Jump directly to Workspace 1–9 with fluid slide |
-| Drag window → Workspace / `+` | Move window to an existing or brand-new workspace |
+| `F3` / `Ctrl+Up` / 4-finger swipe up | Open or close Mission Control (global) |
+| `Space` | Toggle Quick-Zoom peek on the selected or hovered window |
+| `Enter` / Click | Focus the selected window and close Mission Control |
+| `Arrow Keys` / `Tab` / `Shift+Tab` | Navigate across open windows |
+| `Ctrl+Left` / `Ctrl+Right` (or 4-finger swipe) | Slide to the previous or next workspace (`Ctrl+Up`/`Down` on multi-row grids) |
+| `1`–`9` | Jump directly to Workspace 1–9 |
+| Drag window → Workspace or `+` | Move a window to another workspace (or create a new one) |
+| `Esc` | Exit Quick-Zoom, or close Mission Control |
+| `Ctrl+Alt+Left` / `Right` / `Up` / `Down` | Snap active window left, right, maximize, or center (global) |
 
-### CLI Options
+<details>
+<summary><strong>Command-Line Options</strong></summary>
 
 ```sh
 renku-mission-control                           # Toggle Mission Control overlay
-renku-mission-control --install-shortcuts       # Register F3, Ctrl+Up, Ctrl+Left/Right, and Ctrl+Alt+Arrows
-renku-mission-control --switch-workspace right  # Fluid space slide (left|right|up|down) or bounce at edge
+renku-mission-control --daemon                  # Start hidden as a resident background daemon
+renku-mission-control --one-shot                # Run once and exit on dismiss
+renku-mission-control --quit                    # Quit a running resident instance
+renku-mission-control --keep-open               # Keep the overlay open (implies --one-shot)
+renku-mission-control --quick-zoom              # Toggle Quick-Zoom peek on the running overlay
+renku-mission-control --grid 3x2                # Override workspace grid dimensions (up to 32)
+renku-mission-control --workspace 2             # Start on 1-based workspace N
+renku-mission-control --switch-workspace right  # Switch workspace (left|right|up|down)
 renku-mission-control --snap left               # Snap active window (left|right|top-left|top-right|bottom-left|bottom-right|maximize|center)
-renku-mission-control --appearance dark         # Preview in Dark Mode (light|dark)
-renku-mission-control --locale fr               # Preview in a specific locale (en|fr|de|es|ja)
-renku-mission-control --grid 3x2                # Preview an arbitrary columns×rows workspace grid (up to 32)
+renku-mission-control --appearance dark         # Force appearance (light|dark)
+renku-mission-control --locale fr               # Override UI locale (en|fr|de|es|ja)
 renku-mission-control --reduce-motion           # Disable enter/exit and slide animations
+renku-mission-control --force-overlay           # Use screenshot overlay instead of live compositor zoom
+renku-mission-control --preview-progress 0.5    # Freeze workspace slide at normalized progress (0..1)
+renku-mission-control --install-shortcuts       # Register default RenkuOS keyboard shortcuts
+renku-mission-control --help                    # Show usage
 ```
 
----
+</details>
 
-## Developer Guide
+<details>
+<summary><strong>Building from Source</strong></summary>
 
-### Architecture
-
-- `src/expose_layout.rs` (`#![forbid(unsafe_code)]`): Optimal row-partitioning non-overlapping Exposé layout solver preserving aspect ratios and desktop centroids, plus 2D spatial keyboard navigation.
-- `src/animation.rs` (`#![forbid(unsafe_code)]`): `keyframe`-powered `MissionTimeline` (`EaseOutQuint` enter morph, `EaseInOutCubic` exit reverse, staggered `keyframes!` title-pill reveal, `CanTween` for `Rect`, `reduce_motion` support).
-- `src/workspaces.rs` (`#![forbid(unsafe_code)]`): 16:9 workspace strip geometry, miniature window mapping, `+`/remove rules, and drop-target hit testing.
-- `src/snap.rs` (`#![forbid(unsafe_code)]`): Deskbar-aware work-area calculation and snap-rect solver mirroring `app_server`'s `SnapZoneSolver`.
-- `src/shortcuts.rs` / `src/i18n.rs` / `src/icons.rs` / `src/instance.rs`: Atomic `shortcuts_settings` specs, 5-locale `.catkeys` loader, 4×4 supersampled AA icons, and `0600`/`O_NOFOLLOW` single-instance toggle.
-- `cpp/mission_control_bridge.cpp` + `src/bridge.rs`: Zero-fork native Haiku bridge calling `BPrivate::get_window_order`, `get_window_info`, `BPrivate::get_window_preview`, `BPrivate::keep_window_previews`, `BNodeInfo::GetTrackerIcon`, and runtime-`dlsym`-resolved `BPrivate::set_window_workspaces` / `BPrivate::snap_window` (compatible with both PR #2234 and older `libbe.so` builds).
-- `src/bin/renku-mission-control.rs`: Fullscreen borderless GPUI `WindowKind::PopUp` combining `keyframe` timelines with GPUI's native `SpringAnimation` hover/focus physics.
-
-### Host Tests & Linting (Linux)
-
-```bash
+```sh
+# Host unit tests & lint (Linux)
 cargo test --target x86_64-unknown-linux-gnu
 cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
-```
 
-### Cross-Compile & Package for RenkuOS (`x86_64-unknown-haiku`)
-
-```bash
+# Cross-compile & package .hpkg for RenkuOS x86_64
 cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
-./scripts/build-hpkg.sh
+VERSION=0.1.0 ./scripts/build-hpkg.sh
 ```
 
-### License
+</details>
+
+<details>
+<summary><strong>Architecture &amp; Privacy</strong></summary>
+
+- **Safe Rust core (`#![forbid(unsafe_code)]`)**: Layout solver (`src/expose_layout.rs`), keyframe & spring animation timelines (`src/animation.rs`), workspace grid geometry (`src/workspaces.rs`), Deskbar-aware snap math (`src/snap.rs`), and 5-locale `.catkeys` catalog loader (`src/i18n.rs`).
+- **Native Haiku bridge**: Thin C++ bridge (`cpp/mission_control_bridge.cpp` + `src/bridge.rs`) querying live window previews (`BPrivate::get_window_preview`), native HVIF icons (`BNodeInfo::GetTrackerIcon`), workspace layout, and zero-flash VSync-locked workspace transitions with display-mode sync.
+- **Resident 0 Hz standby & IPC safety**: Keeps a single user-owned instance gated by `0600`/`O_NOFOLLOW` lock files and disarms all animation/refresh timers while hidden. All window previews stay strictly in local memory and are never written to disk.
+
+</details>
+
+## License
 
 MIT — see [LICENSE](LICENSE).
